@@ -1,0 +1,10 @@
+{
+    "python.defaultInterpreterPath": "/home/ubuntu/inz/venv/bin/python",
+    "python.terminal.activateEnvironment": true, 
+    "python.analysis.extraPaths": [
+        "/home/ubuntu/inz/modulus-sym"
+    ],
+    "basedpyright.analysis.extraPaths": [
+        "/home/ubuntu/inz/modulus-sym"
+    ]
+}

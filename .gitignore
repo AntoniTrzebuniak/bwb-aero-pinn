@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Experiment outputs (checkpoints, TensorBoard, .vtp/.csv dumps, plots)
+outputs/
+multirun/
+
+# Model checkpoints and logs saved outside outputs/
+*.pth
+*.pt
+*.log
+nohup.out
+events.out.tfevents.*
+
+# Editor / OS
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

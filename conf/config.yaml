@@ -1,0 +1,235 @@
+# =============================================================================
+# Wing PINN - Hydra / Modulus-Sym 1.8 configuration
+#
+# Baseline case: straight wing extruded from the AG25 airfoil, span 1.2 m.
+# To switch to the target BWB UAV only `custom.geometry.stl_path` (and, if the
+# CAD frame differs, `units_scale` / `axis_map`) has to be changed.
+#
+# Solver frame (after geometry pre-processing):
+#   x - streamwise (chord), y - spanwise (symmetry plane at y = 0), z - vertical.
+# All quantities seen by the network are non-dimensional when
+# `custom.nondim.enabled: true` (length / chord, velocity / V_inf,
+# pressure / (rho V_inf^2)).
+# =============================================================================
+
+defaults:
+  - modulus_default
+  - arch:
+      - fully_connected
+  - scheduler: tf_exponential_lr
+  - optimizer: adam
+  - loss: sum
+  - _self_
+
+# --------------------------------------------------------------------------- #
+# Experiment directory = Hydra run dir (resolver in src/experiment.py)
+#   train.py    -> outputs/<stl_name>_run_<nr>/          (new number per launch)
+#   evaluate.py -> latest outputs/<stl_name>_run_<nr>/   (or run_dir=...)
+# Hydra's own logs go to <run_dir>/.hydra/<job>/ so both jobs share the folder.
+# --------------------------------------------------------------------------- #
+hydra:
+  run:
+    dir: ${experiment_dir:${hydra:job.name},${custom.geometry.stl_path},${custom.experiment.name},${custom.experiment.resume},${custom.experiment.resume_dir},${custom.experiment.run_dir},${custom.experiment.outputs_root}}
+  output_subdir: .hydra/${hydra:job.name}
+
+network_dir: train      # Modulus rolling checkpoint / monitors / inferencers -> <run_dir>/train
+
+# --------------------------------------------------------------------------- #
+# Runtime / memory (RTX 4050 Laptop, 6 GB VRAM)
+# --------------------------------------------------------------------------- #
+jit: false              # TorchScript + nvfuser is unreliable on torch 2.5
+cuda_graphs: true
+cuda_graph_warmup: 20
+save_filetypes: "vtk"   # inferencers / constraints -> .vtp (ParaView)
+summary_histograms: "on"
+
+# functorch-based derivative evaluation for the FC network. Measured here:
+#   func_arch=false -> peak 4.63 GB allocated / 6.18 GB reserved (OOM risk)
+#   func_arch=true  -> peak 2.66 GB allocated / 3.58 GB reserved, ~10 % faster
+graph:
+  func_arch: true
+  func_arch_allow_partial_hessian: true
+
+# Automatic Mixed Precision (autocast + dynamic loss / derivative scaling).
+# Fully wired - enable with `python train.py amp.enabled=true [amp.dtype=bfloat16]`.
+# NOTE (measured on this stack, modulus-sym 1.8.0 + modulus 0.9.0 + torch 2.5):
+#   fp16 autocast yields outlier second derivatives (u_xx off by ~1e6 on ~2 %
+#   of points, SiLU double-backward runs in half precision because the core
+#   FCLayer bypasses the Sym AMP guards) and both fp16/bf16 diverge within a
+#   few hundred steps, while fp32 converges monotonically. Peak VRAM in fp32
+#   with the batch sizes below is well under 1 GB, so AMP is OFF by default.
+amp:
+  enabled: false
+  mode: per_order_scaler
+  dtype: float16        # float16 | bfloat16
+  autocast_activation: false
+  autocast_firstlayer: false
+  default_max_scale_log2: 0
+
+# --------------------------------------------------------------------------- #
+# Network: MLP [x, y, z] -> [u, v, w, p], 6 x 256, SiLU
+# --------------------------------------------------------------------------- #
+arch:
+  fully_connected:
+    layer_size: 512
+    nr_layers: 8
+    activation_fn: silu
+    skip_connections: false
+    adaptive_activations: false
+    weight_norm: true
+
+# --------------------------------------------------------------------------- #
+# Optimiser / scheduler
+# --------------------------------------------------------------------------- #
+optimizer:
+  lr: 1.0e-3
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  amsgrad: false
+
+scheduler:
+  decay_rate: 0.95
+  decay_steps: 2000
+
+training:
+  max_steps: 100000
+  grad_agg_freq: 1
+  rec_results_freq: 2000      # inferencers / monitors
+  rec_constraint_freq: 10000  # dumps constraint point clouds (.vtp) - large
+  save_network_freq: 1000
+  print_stats_freq: 100
+  summary_freq: 200
+  grad_clip_max_norm: 1.0
+  monitor_grad_clip: true
+
+# --------------------------------------------------------------------------- #
+# Collocation batch sizes (points per optimiser step) - keep small for 6 GB
+# --------------------------------------------------------------------------- #
+batch_size:
+  # Scales every size below by this factor (rounded, min 1 if the base is > 0).
+  # CLI: python train.py batch_size.multiplier=0.5
+  multiplier: 0.25
+  interior: 1024         # far field volume
+  interior_near: 6144    # refined box around the wing
+  inlet: 1024
+  outlet: 1024
+  walls: 1024
+  symmetry: 1024
+  wing: 1024             # no-slip surface
+  monitor: 2048
+  inferencer: 4096
+
+# --------------------------------------------------------------------------- #
+# Problem definition (not interpreted by Modulus internally)
+# --------------------------------------------------------------------------- #
+custom:
+  experiment:
+    outputs_root: outputs         # experiments live in <outputs_root>/<stl_name>_run_<nr>
+    name: null                    # manual folder name instead of auto numbering
+    resume: false                 # train.py: continue an existing experiment ...
+    resume_dir: null              # ... located here, e.g. outputs/ag25_120cm_run_001
+    run_dir: null                 # evaluate.py: experiment to evaluate (default: latest)
+    save_milestone_freq: 10000    # train/checkpoints/step_XXXXXX.pt (never overwritten)
+
+  geometry:
+    stl_path: "geometry/ag25 - 120cm.stl"
+    units_scale: 0.001            # STL units -> metres (mm -> m)
+    # Map CAD axes onto solver axes.  Entry i gives the CAD axis (optionally
+    # signed) that becomes solver axis i.  AG25 STL: X chord, Y up, Z span.
+    axis_map: ["x", "z", "y"]     # solver (x, y, z) = CAD (x, z, y)
+    center_span: true             # translate so the span is centred at y = 0
+    leading_edge_at_origin: true  # translate so x_min = 0 (LE) and z mid = 0
+    half_model: true              # simulate y >= 0 with a symmetry plane
+    airtight: true
+    fallback:                     # procedural wing used when the STL is missing
+      chord: 0.2515
+      span: 1.2
+      max_camber: 0.02
+      camber_position: 0.4
+      thickness: 0.075
+      n_chord: 120
+      n_span: 60
+
+  fluid:
+    rho: 1.225                    # kg/m^3
+    nu: 1.48e-5                   # m^2/s
+    V_inf: 15.0                   # m/s
+    alpha_deg: 2.0                # angle of attack
+
+  nondim:
+    enabled: true
+    length_ref: chord             # "chord" | "span" | explicit float [m]
+
+  tunnel:                         # virtual wind tunnel, extents in chords
+    upstream: 3.0                 # from the leading edge
+    downstream: 6.0               # from the trailing edge
+    lateral: 2.0                  # beyond the wing tip
+    vertical: 3.0                 # above and below the wing mid-plane
+    wall_bc: freestream           # "slip" (n.u = 0) | "freestream" (Dirichlet)
+    normalise_network_inputs: true
+
+  sampling:
+    batch_per_epoch: 100          # pre-sampled batches per constraint
+    quasirandom: false
+    # PDE residual weight lambda = clamp(sdf, 0.1, 1.0) (wall distance in solver
+    # units); the clamp keeps near-wall points from being weighted to ~0.
+    sdf_weighting: false
+    # Modulus computes each loss as an integral: sum(lambda * r^2 * area), i.e.
+    # the effective weight of a constraint is lambda * |D_k| (measured in solver
+    # units: tunnel volume ~262, walls ~145, near-field box ~0.51, half wing ~4.8).
+    # With normalize_by_area the
+    # lambdas are rescaled so that the weights of one batch sum exactly to the
+    # values in `loss_weights` (weighted MSE instead of an integral over |D_k|).
+    normalize_by_area: true
+    near_field:
+      enabled: true
+      upstream: 0.05               # chords ahead of the LE
+      downstream: 0.5             # chords behind the TE  
+      vertical: 0.08              # chords above / below
+      lateral: 0.2                # chords beyond the tip
+
+  loss_weights:
+    interior:
+      continuity: 1.0
+      momentum_x: 1.0
+      momentum_y: 1.0
+      momentum_z: 1.0
+    interior_near_multiplier: 2.0 # near-field PDE weights = interior * this
+    inlet: 2.0
+    outlet: 1.0
+    walls: 1.0
+    symmetry: 1.0
+    wing: 2.0
+
+  curriculum:                     # Reynolds continuation with SequentialSolver
+    enabled: false
+    # effective nu multipliers, each stage runs `training.max_steps` steps
+    nu_multipliers: [50.0, 5.0, 1.0]
+
+  monitors:
+    enabled: true
+
+  inferencers:
+    enabled: true
+    slice_resolution: [160, 80]   # (x, z) points on the mid-span slice
+
+  evaluate:
+    # checkpoint: null -> train/checkpoints/final_model.pt > newest step_*.pt > train/flow_network.0.pth
+    # CLI shortcut: python evaluate.py run_dir=outputs/ag25_120cm_run_001 checkpoint=checkpoints/step_030000.pt
+    checkpoint: null
+    auto_plot: true                   # run src/plotting.py after the evaluation
+    plots:
+      dpi: 300
+      cmap: viridis
+      diverging_cmap: RdBu_r
+      streamlines: true               # false -> velocity vectors (quiver)
+      streamline_density: 0.9
+      quiver_stride: 8
+    surface_mode: vertices            # "vertices" | "sample"
+    n_surface_samples: 20000          # used when surface_mode == "sample"
+    mirror_half_model: true           # evaluate y < 0 by mirroring (half model)
+    span_stations: [0.1, 0.25, 0.5, 0.75]   # eta = 2y / span
+    slice_resolution: [600, 300]
+    slice_margin: [2, 2.0, 0.75]   # chords: upstream, downstream, vertical
+    batch_size: 8192

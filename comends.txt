@@ -1,0 +1,2 @@
+watch -n 0.5 nvidia-smi
+python train.py custom.experiment.resume=true custom.experiment.resume_dir=outputs/ag25_120cm_run_002
