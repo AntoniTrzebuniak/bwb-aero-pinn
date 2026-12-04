@@ -117,6 +117,8 @@ batch_size:
   walls: 1024
   symmetry: 1024
   wing: 1024             # no-slip surface
+  integral_planes: 4     # cross-sections x = const per step (volume-flux constraint)
+  integral_points: 1024  # quadrature points per cross-section
   monitor: 2048
   inferencer: 4096
 
@@ -156,6 +158,22 @@ custom:
     nu: 1.48e-5                   # m^2/s
     V_inf: 15.0                   # m/s
     alpha_deg: 2.0                # angle of attack
+
+  network:
+    # "fully_connected" (arch.fully_connected) | "fourier": same MLP fed with
+    # sin/cos(2 pi k x_hat) features of the normalised inputs (x_hat in [-1, 1]
+    # over the tunnel), k from fourier_frequencies; counters the spectral bias
+    # of a plain MLP towards features much larger than the chord.
+    arch: fully_connected
+    fourier_frequencies: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    # Velocity outputs = free stream + MLP output. Without the offset the
+    # untrained net gives u ~ 0, an exact Navier-Stokes + no-slip solution that
+    # training cannot leave (stagnant slab around the wing, runs 001-009).
+    freestream_offset: true
+    # Velocities multiplied by tanh(d / delta), d = distance to the wing from a
+    # small frozen MLP fitted to the STL at start-up: no-slip holds exactly.
+    hard_no_slip: false
+    hard_no_slip_delta: 0.05      # solver length units (chords)
 
   nondim:
     enabled: true
@@ -201,6 +219,9 @@ custom:
     walls: 1.0
     symmetry: 1.0
     wing: 2.0
+    # weight of the squared *relative* flux error, summed over the planes of a
+    # step (0 disables the constraint); 10 -> a 3 % flux error costs ~1e-2
+    integral_continuity: 10.0
 
   curriculum:                     # Reynolds continuation with SequentialSolver
     enabled: false

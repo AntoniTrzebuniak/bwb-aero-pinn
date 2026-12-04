@@ -41,9 +41,11 @@ import modulus.sym.trainer as modulus_trainer
 from modulus.sym.domain import Domain
 from modulus.sym.domain.constraint import (
     Constraint,
+    IntegralBoundaryConstraint,
     PointwiseBoundaryConstraint,
     PointwiseInteriorConstraint,
 )
+from modulus.sym.geometry.primitives_3d import Plane
 from modulus.sym.domain.inferencer import PointwiseInferencer
 from modulus.sym.domain.monitor import PointwiseMonitor
 from modulus.sym.hydra import ModulusConfig, to_absolute_path
@@ -60,7 +62,13 @@ from src.experiment import (
     step_from_modulus_dir,
     write_config_snapshot,
 )
-from src.model import make_flow_network, make_nodes
+from src.model import (
+    fit_wall_distance,
+    hard_no_slip_enabled,
+    make_flow_network,
+    make_nodes,
+    network_output_shift,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +322,54 @@ def add_constraints(domain: Domain, nodes: List[Node], case: WingCase, cfg: Dict
             near_w,
             _batch_size(cfg, "interior_near"),
         )
+
+    add_integral_continuity(domain, nodes, case, cfg)
+
+
+def add_integral_continuity(domain: Domain, nodes: List[Node], case: WingCase, cfg: DictConfig) -> None:
+    """Volume flux through cross-sections x = const must equal the inlet flux.
+
+    The pointwise continuity residual alone lets the network drain fluid through
+    a small, systematic negative divergence (run_009 lost 11 % of the inlet flux
+    by the outlet), which is how the stagnant slab around the wing forms. The
+    tunnel walls, symmetry plane and wing carry no net flux, so the exact flux
+    through every plane is u_inf* times the plane area.
+    """
+    n_planes = _batch_size(cfg, "integral_planes")
+    n_points = _batch_size(cfg, "integral_points")
+    weight = float(cfg.custom.loss_weights.get("integral_continuity", 0.0))
+    if n_planes <= 0 or n_points <= 0 or weight <= 0.0:
+        return
+    geo = case.geometry
+    tb = geo.tunnel_bounds
+    x_pos = Symbol("x_pos")
+    plane = Plane((x_pos, tb.y_min, tb.z_min), (x_pos, tb.y_max, tb.z_max), 1)
+    area = (tb.y_max - tb.y_min) * (tb.z_max - tb.z_min)
+    flux = case.scales.inflow_star[0] * area
+    margin = 0.02 * (tb.x_max - tb.x_min)
+
+    def in_fluid(invar: Dict[str, np.ndarray], params: Dict[str, np.ndarray]) -> np.ndarray:
+        return np.greater(geo.fluid.sdf(invar, params)["sdf"], 0.0)
+
+    domain.add_constraint(
+        IntegralBoundaryConstraint(
+            nodes=nodes,
+            geometry=plane,
+            outvar={"normal_dot_vel": flux},
+            batch_size=n_planes,
+            integral_batch_size=n_points,
+            criteria=in_fluid,
+            # loss = weight * sum_planes (relative flux error)^2
+            lambda_weighting={"normal_dot_vel": weight / flux**2},
+            parameterization={x_pos: (tb.x_min + margin, tb.x_max - margin)},
+            batch_per_epoch=int(cfg.custom.sampling.batch_per_epoch),
+        ),
+        "integral_continuity",
+    )
+    logger.info(
+        "Integral continuity: %d planes x %d points per step, x in [%.2f, %.2f], flux target %.4f, weight %.3g",
+        n_planes, n_points, tb.x_min + margin, tb.x_max - margin, flux, weight,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -595,7 +651,17 @@ def run(cfg: ModulusConfig) -> None:
         logger.info("GPU: %s, free VRAM %.2f / %.2f GB", torch.cuda.get_device_name(0), free / 1e9, total / 1e9)
 
     input_bounds = case.geometry.tunnel_bounds if bool(cfg.custom.tunnel.normalise_network_inputs) else None
-    flow_net = make_flow_network(cfg, input_bounds=input_bounds)
+    distance_net = (
+        fit_wall_distance(case.geometry.mesh, case.geometry.tunnel_bounds, case.geometry.wing.sdf)
+        if hard_no_slip_enabled(cfg)
+        else None
+    )
+    flow_net = make_flow_network(
+        cfg,
+        input_bounds=input_bounds,
+        output_shift=network_output_shift(cfg, case.scales),
+        distance_net=distance_net,
+    )
 
     milestones = MilestoneSaver(
         flow_net,

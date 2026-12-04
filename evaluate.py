@@ -47,7 +47,14 @@ from modulus.sym.node import Node
 
 from src.case import WingCase, build_case
 from src.experiment import ExperimentPaths, eval_tag_for, load_checkpoint, resolve_checkpoint
-from src.model import INPUT_KEYS, make_flow_network, make_nodes
+from src.model import (
+    INPUT_KEYS,
+    WallDistanceNet,
+    hard_no_slip_enabled,
+    make_flow_network,
+    make_nodes,
+    network_output_shift,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -461,7 +468,14 @@ def inlet_pressure_check(evaluator: FlowEvaluator, case: WingCase, n: int = 2048
 # Experiment / config handling
 # --------------------------------------------------------------------------- #
 # groups that must match the training run (geometry, scaling, network inputs)
-_SNAPSHOT_GROUPS = (("arch",), ("custom", "geometry"), ("custom", "fluid"), ("custom", "nondim"), ("custom", "tunnel"))
+_SNAPSHOT_GROUPS = (
+    ("arch",),
+    ("custom", "geometry"),
+    ("custom", "fluid"),
+    ("custom", "nondim"),
+    ("custom", "tunnel"),
+    ("custom", "network"),
+)
 
 
 def apply_training_snapshot(cfg: DictConfig, paths: ExperimentPaths) -> Optional[Path]:
@@ -484,6 +498,14 @@ def apply_training_snapshot(cfg: DictConfig, paths: ExperimentPaths) -> Optional
         leaf = group[-1]
         if node_snap is not None and leaf in node_snap and node_cfg is not None and leaf in node_cfg:
             node_cfg[leaf] = OmegaConf.merge(node_cfg[leaf], node_snap[leaf])
+    if "network" in cfg.custom:
+        # options missing from older snapshots were not used by those runs
+        snap_network = snap.custom.get("network", {}) if "custom" in snap else {}
+        for key in ("freestream_offset", "hard_no_slip"):
+            if key not in snap_network:
+                cfg.custom.network[key] = False
+        if "arch" not in snap_network:
+            cfg.custom.network.arch = "fully_connected"
     logger.info("Applied training snapshot %s for groups %s", snap_path.name, [".".join(g) for g in _SNAPSHOT_GROUPS])
     return snap_path
 
@@ -573,7 +595,14 @@ def run(cfg: ModulusConfig) -> None:
     checkpoint = resolve_checkpoint(paths, ev_cfg.get("checkpoint", None))
     case = build_case(cfg)
     input_bounds = case.geometry.tunnel_bounds if bool(cfg.custom.tunnel.normalise_network_inputs) else None
-    flow_net = make_flow_network(cfg, input_bounds=input_bounds)
+    # weights of the frozen distance net come from the checkpoint
+    distance_net = WallDistanceNet(case.geometry.tunnel_bounds) if hard_no_slip_enabled(cfg) else None
+    flow_net = make_flow_network(
+        cfg,
+        input_bounds=input_bounds,
+        output_shift=network_output_shift(cfg, case.scales),
+        distance_net=distance_net,
+    )
     nodes = make_nodes(flow_net, case.scales)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

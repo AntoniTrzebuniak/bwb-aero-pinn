@@ -9,15 +9,23 @@ with the viscosity / density expressed in solver units (see `FlowScales`).
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
+import numpy as np
+import torch
+import trimesh
 from omegaconf import DictConfig
+from scipy.spatial import cKDTree
+from torch import Tensor, nn
 
 from modulus.sym.eq.pdes.basic import NormalDotVec
 from modulus.sym.eq.pdes.navier_stokes import NavierStokes
 from modulus.sym.hydra import instantiate_arch
 from modulus.sym.key import Key
+from modulus.sym.models.activation import Activation
 from modulus.sym.models.arch import Arch
+from modulus.sym.models.fourier_net import FourierNetArch
+from modulus.sym.models.fully_connected import FullyConnectedArch
 from modulus.sym.node import Node
 
 from src.geometry import BoxBounds
@@ -49,16 +57,133 @@ def make_pde_nodes(scales: FlowScales, nu_multiplier: float = 1.0) -> List[Node]
     return navier_stokes.make_nodes() + normal_dot_vel.make_nodes()
 
 
+class WallDistanceNet(nn.Module):
+    """Small frozen MLP approximating the unsigned distance to the body (solver units).
+
+    Smooth (SiLU) and therefore twice differentiable, which the hard no-slip
+    factor needs inside the Navier-Stokes residuals.
+    """
+
+    def __init__(self, bounds: BoxBounds, width: int = 128, depth: int = 4, clip: float = 0.5) -> None:
+        super().__init__()
+        self.register_buffer("center", torch.tensor(bounds.center, dtype=torch.float32))
+        self.register_buffer("half_extent", torch.tensor([max(h, 1e-6) for h in bounds.half_extent], dtype=torch.float32))
+        self.register_buffer("clip", torch.tensor(float(clip)))
+        layers: List[nn.Module] = []
+        n_in = 3
+        for _ in range(depth):
+            layers += [nn.Linear(n_in, width), nn.SiLU()]
+            n_in = width
+        layers.append(nn.Linear(n_in, 1))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, xyz: Tensor) -> Tensor:
+        return self.net((xyz - self.center) / self.half_extent)
+
+
+def fit_wall_distance(
+    mesh: trimesh.Trimesh,
+    region: BoxBounds,
+    body_sdf: Callable[[Dict[str, np.ndarray], Dict[str, np.ndarray]], Dict[str, np.ndarray]],
+    clip: float = 0.5,
+    steps: int = 8000,
+    seed: int = 0,
+) -> WallDistanceNet:
+    """Fit `WallDistanceNet` to the signed wall distance clipped to [-clip, clip] (solver units).
+
+    The magnitude comes from a KD-tree on dense surface samples, the sign from
+    the body SDF (`Tessellation.sdf`, positive inside the solid); the target is
+    positive in the fluid. A signed distance is smooth through the wall, an
+    unsigned one has a kink there that a smooth MLP cannot represent.
+    """
+    rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)
+    surface, face_idx = trimesh.sample.sample_surface(mesh, 400_000, seed=seed)
+    tree = cKDTree(surface)
+    lo, hi = np.asarray(region.lower), np.asarray(region.upper)
+    shell_lo = np.maximum(np.asarray(mesh.bounds[0]) - clip, lo)
+    shell_hi = np.minimum(np.asarray(mesh.bounds[1]) + clip, hi)
+    sel = rng.choice(len(surface), 200_000, replace=False)
+    jitter = rng.normal(0.0, 0.02, (len(sel), 1)) * mesh.face_normals[face_idx[sel]]
+    pts = np.vstack([
+        rng.uniform(lo, hi, (100_000, 3)),
+        rng.uniform(shell_lo, shell_hi, (200_000, 3)),
+        surface[sel] + jitter,
+    ])
+    magnitude = tree.query(pts)[0]
+    inside = body_sdf({"x": pts[:, 0:1], "y": pts[:, 1:2], "z": pts[:, 2:3]}, {})["sdf"].reshape(-1) > 0.0
+    dist = np.clip(np.where(inside, -magnitude, magnitude), -clip, clip)
+    model = WallDistanceNet(region, clip=clip).cuda() if torch.cuda.is_available() else WallDistanceNet(region, clip=clip)
+    dev = next(model.parameters()).device
+    X = torch.tensor(pts, dtype=torch.float32, device=dev)
+    Y = torch.tensor(dist[:, None], dtype=torch.float32, device=dev)
+    opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    near_w = 1.0 + 9.0 * (Y.abs() < 0.1).float()  # accuracy matters at the wall
+    for _ in range(steps):
+        idx = torch.randint(0, X.shape[0], (16384,), device=dev)
+        loss = (near_w[idx] * (model(X[idx]) - Y[idx]) ** 2).mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        sched.step()
+    with torch.no_grad():
+        pred = model(X).squeeze(1)
+        err = (pred - Y.squeeze(1)).abs()
+        near = Y.squeeze(1).abs() < 0.1
+        surf = torch.tensor(surface[rng.choice(len(surface), 50_000, replace=False)], dtype=torch.float32, device=dev)
+        on_surface = model(surf).abs()
+    logger.info(
+        "Wall-distance net: mean |err| %.2e (|d|<0.1: %.2e), on surface: mean %.2e / p99 %.2e / max %.2e",
+        float(err.mean()), float(err[near].mean()), float(on_surface.mean()),
+        float(on_surface.quantile(0.99)), float(on_surface.max()),
+    )
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model.cpu()
+
+
+class HardNoSlipArch(FullyConnectedArch):
+    """MLP whose velocities are multiplied by f(d) = tanh(d / delta), d = distance to the body.
+
+    u = v = w = 0 holds on the wall by construction, so the optimiser can no
+    longer satisfy no-slip by stopping the flow in a thick region around the
+    wing (the stagnant slab of runs 001-009). The distance net is a frozen
+    submodule, so it is saved and restored with the flow network weights.
+    """
+
+    def __init__(self, *args, distance_net: WallDistanceNet, delta: float, **kwargs) -> None:  # noqa: ANN002, ANN003
+        super().__init__(*args, **kwargs)
+        self.distance_net = distance_net
+        self.delta = float(delta)
+        self.eps = 1e-3 * float(delta)
+
+    def _tensor_forward(self, x: Tensor) -> Tensor:
+        out = super()._tensor_forward(x)
+        d = self.distance_net(x)
+        f = torch.tanh((torch.sqrt(d * d + self.eps**2) - self.eps) / self.delta)
+        return torch.cat([out[..., 0:3] * f, out[..., 3:4]], dim=-1)
+
+
 def make_flow_network(
     cfg: DictConfig,
     input_bounds: Optional[BoxBounds] = None,
+    output_shift: Optional[Sequence[float]] = None,
+    distance_net: Optional[WallDistanceNet] = None,
 ) -> Arch:
     """Instantiate the MLP from `cfg.arch.fully_connected`.
 
     When `input_bounds` is given the inputs are affinely mapped onto [-1, 1]
-    inside the architecture via `Key(..., scale=(shift, scale))`. The scaling
-    is not part of the checkpoint, so the same bounds must be used at
-    inference time (both `train.py` and `evaluate.py` go through this function).
+    inside the architecture via `Key(..., scale=(shift, scale))`.
+
+    When `output_shift = (u, v, w)` is given the velocity outputs become
+    `shift + raw_output`, i.e. the MLP predicts the deviation from the free
+    stream. Without it the untrained network outputs u ~ 0, which is an exact
+    solution of the Navier-Stokes equations and of the no-slip condition, and
+    training gets trapped in it (stagnant slab around the body, run_001-009).
+
+    Neither scaling is part of the checkpoint, so train.py and evaluate.py must
+    build the network with the same arguments.
     """
     input_keys = list(INPUT_KEYS)
     if input_bounds is not None:
@@ -66,21 +191,63 @@ def make_flow_network(
             Key(name, scale=(float(center), float(max(half, 1e-12))))
             for name, center, half in zip(("x", "y", "z"), input_bounds.center, input_bounds.half_extent)
         ]
-    net = instantiate_arch(
-        input_keys=input_keys,
-        output_keys=OUTPUT_KEYS,
-        cfg=cfg.arch.fully_connected,
-    )
+    output_keys = list(OUTPUT_KEYS)
+    if output_shift is not None:
+        output_keys = [Key(name, scale=(float(s), 1.0)) for name, s in zip(("u", "v", "w"), output_shift)]
+        output_keys.append(Key("p"))
+    network_cfg = cfg.custom.get("network", {}) or {}
+    arch_name = str(network_cfg.get("arch", "fully_connected"))
+    if arch_name == "fourier":
+        if distance_net is not None:
+            raise ValueError("custom.network.hard_no_slip is only implemented for arch=fully_connected")
+        fc = cfg.arch.fully_connected
+        freqs = [float(f) for f in network_cfg.get("fourier_frequencies", list(range(1, 25)))]
+        net = FourierNetArch(
+            input_keys=input_keys,
+            output_keys=output_keys,
+            frequencies=("axis", freqs),
+            frequencies_params=("axis", freqs),
+            activation_fn=Activation[str(fc.activation_fn).upper()],
+            layer_size=int(fc.layer_size),
+            nr_layers=int(fc.nr_layers),
+            skip_connections=bool(fc.skip_connections),
+            weight_norm=bool(fc.weight_norm),
+        )
+        logger.info("Fourier-feature network: axis frequencies %s", freqs)
+    elif distance_net is not None:
+        fc = cfg.arch.fully_connected
+        delta = float(cfg.custom.network.get("hard_no_slip_delta", 0.05))
+        net = HardNoSlipArch(
+            input_keys=input_keys,
+            output_keys=output_keys,
+            layer_size=int(fc.layer_size),
+            nr_layers=int(fc.nr_layers),
+            activation_fn=Activation[str(fc.activation_fn).upper()],
+            skip_connections=bool(fc.skip_connections),
+            adaptive_activations=bool(fc.adaptive_activations),
+            weight_norm=bool(fc.weight_norm),
+            distance_net=distance_net,
+            delta=delta,
+        )
+        logger.info("Hard no-slip: velocities x tanh(d / %.3g), d from the frozen wall-distance net", delta)
+    else:
+        net = instantiate_arch(
+            input_keys=input_keys,
+            output_keys=output_keys,
+            cfg=cfg.arch.fully_connected,
+        )
+    if output_shift is not None:
+        logger.info("Network velocity outputs offset by the free stream: %s", [round(float(s), 6) for s in output_shift])
     if input_bounds is not None:
         logger.info(
             "Network input scaling: center=%s, half-extent=%s",
             [round(c, 4) for c in input_bounds.center],
             [round(h, 4) for h in input_bounds.half_extent],
         )
-    n_params = sum(p.numel() for p in net.parameters())
+    n_params = sum(p.numel() for p in net.parameters() if p.requires_grad)
     logger.info(
         "Flow network: %s, %d layers x %d, activation=%s, params=%d",
-        cfg.arch.fully_connected.arch_type,
+        type(net).__name__,
         cfg.arch.fully_connected.nr_layers,
         cfg.arch.fully_connected.layer_size,
         cfg.arch.fully_connected.activation_fn,
@@ -100,3 +267,16 @@ def make_nodes(
     if extra_nodes:
         nodes += list(extra_nodes)
     return nodes
+
+
+def network_output_shift(cfg: DictConfig, scales: FlowScales) -> Optional[Sequence[float]]:
+    """Free-stream velocity offset for `make_flow_network`, or None if disabled."""
+    network_cfg = cfg.custom.get("network", None)
+    if network_cfg is None or not bool(network_cfg.get("freestream_offset", False)):
+        return None
+    return scales.inflow_star
+
+
+def hard_no_slip_enabled(cfg: DictConfig) -> bool:
+    network_cfg = cfg.custom.get("network", None)
+    return network_cfg is not None and bool(network_cfg.get("hard_no_slip", False))
