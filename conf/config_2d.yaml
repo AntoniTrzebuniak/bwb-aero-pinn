@@ -1,0 +1,154 @@
+# =============================================================================
+# 2D test: AG25 section (wing STL sliced at mid-span) in a 2D virtual tunnel.
+# Same physics scales, constraint weighting and network options as the 3D case;
+# solver frame x - streamwise (chord), y - vertical (3D z), chord = 1.
+#   python train_2d.py                                  # Re ~ 189 (nu = 0.02)
+#   python train_2d.py custom.fluid.nu=1.48e-5 custom.curriculum.enabled=true
+# =============================================================================
+
+defaults:
+  - modulus_default
+  - arch:
+      - fully_connected
+  - scheduler: tf_exponential_lr
+  - optimizer: adam
+  - loss: sum
+  - _self_
+
+hydra:
+  run:
+    dir: ${experiment_dir:train,${custom.experiment.tag},${custom.experiment.name},${custom.experiment.resume},${custom.experiment.resume_dir},null,${custom.experiment.outputs_root}}
+  output_subdir: .hydra/${hydra:job.name}
+
+network_dir: train
+jit: false
+cuda_graphs: true
+cuda_graph_warmup: 20
+save_filetypes: "vtk"
+summary_histograms: "off"
+
+graph:
+  func_arch: true
+  func_arch_allow_partial_hessian: true
+
+amp:
+  enabled: false
+  mode: per_order_scaler
+  dtype: float16
+  autocast_activation: false
+  autocast_firstlayer: false
+  default_max_scale_log2: 0
+
+arch:
+  fully_connected:
+    layer_size: 256
+    nr_layers: 6
+    activation_fn: silu
+    skip_connections: false
+    adaptive_activations: false
+    weight_norm: true
+
+optimizer:
+  lr: 1.0e-3
+
+scheduler:
+  decay_rate: 0.95
+  decay_steps: 2000
+
+training:
+  max_steps: 20000
+  rec_results_freq: 100000
+  rec_constraint_freq: 100000
+  save_network_freq: 1000
+  print_stats_freq: 500
+  summary_freq: 200
+  grad_clip_max_norm: 1.0
+
+batch_size:
+  multiplier: 1
+  interior: 2048
+  interior_near: 8192
+  inlet: 512
+  outlet: 512
+  walls: 1024
+  airfoil: 2048
+  integral_lines: 4
+  integral_points: 512
+
+custom:
+  experiment:
+    tag: ag25_section_2d          # experiment folders: outputs/<tag>_run_<nr>
+    outputs_root: outputs
+    name: null
+    resume: false
+    resume_dir: null
+    save_milestone_freq: 10000
+
+  geometry:
+    stl_path: "geometry/ag25 - 120cm.stl"
+    units_scale: 0.001
+    axis_map: ["x", "z", "y"]
+    center_span: true
+    leading_edge_at_origin: true
+    section_eta: 0.0              # spanwise station 2y/b of the slice
+    half_model: true              # unused in 2D (kept for load_wing_mesh)
+    fallback: {}
+
+  fluid:
+    rho: 1.225
+    nu: 0.02                      # 0.02 -> Re_c ~ 189;  1.48e-5 -> Re_c ~ 2.55e5
+    V_inf: 15.0
+    alpha_deg: 2.0
+
+  nondim:
+    enabled: true
+    length_ref: chord
+
+  tunnel:                         # in chords
+    upstream: 3.0
+    downstream: 6.0
+    vertical: 3.0
+    wall_bc: freestream           # "freestream" | "slip"
+
+  network:
+    arch: fully_connected         # "fully_connected" | "fourier"
+    fourier_frequencies: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    freestream_offset: true
+    # u = u_inf + phi * N with phi = 0 on the inlet and top/bottom walls
+    # (far-field Dirichlet conditions exact); fully_connected only
+    hard_far_field: false
+    hard_far_field_width: 0.5     # chords over which phi rises from 0 to ~1
+    # velocities *= tanh(d/δ) with d = signed wall distance (exact no-slip);
+    # kills the stagnant-slab local minimum seen with soft airfoil BC
+    hard_no_slip: true
+    hard_no_slip_delta: 0.04      # chords; ~BL scale at the training Re
+  warm_start:
+    panel_pressure: true          # supervise surface p* = Cp_panel / 2
+    panel_pressure_weight: 5.0
+
+  sampling:
+    batch_per_epoch: 100
+    normalize_by_area: true
+    near_field:                   # refined box around the airfoil (chords)
+      upstream: 0.5
+      downstream: 1.5
+      vertical: 0.5
+
+  loss_weights:
+    pde: 1.0
+    pde_near: 4.0
+    inlet: 2.0
+    outlet: 1.0
+    walls: 1.0
+    airfoil: 2.0
+    integral_continuity: 10.0
+
+  curriculum:
+    enabled: false
+    nu_multipliers: [100.0, 10.0, 1.0]
+
+  evaluate:
+    only: false                   # true: skip training, evaluate resume_dir
+    checkpoint: null              # default: train/checkpoints/final_model.pt
+    field_resolution: [500, 250]
+    field_margin: [0.75, 1.5, 0.6]   # chords: upstream, downstream, vertical

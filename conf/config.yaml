@@ -71,8 +71,8 @@ amp:
 # --------------------------------------------------------------------------- #
 arch:
   fully_connected:
-    layer_size: 512
-    nr_layers: 8
+    layer_size: 256
+    nr_layers: 6
     activation_fn: silu
     skip_connections: false
     adaptive_activations: false
@@ -93,7 +93,7 @@ scheduler:
   decay_steps: 2000
 
 training:
-  max_steps: 100000
+  max_steps: 50000
   grad_agg_freq: 1
   rec_results_freq: 2000      # inferencers / monitors
   rec_constraint_freq: 10000  # dumps constraint point clouds (.vtp) - large
@@ -109,7 +109,7 @@ training:
 batch_size:
   # Scales every size below by this factor (rounded, min 1 if the base is > 0).
   # CLI: python train.py batch_size.multiplier=0.5
-  multiplier: 0.25
+  multiplier: 1
   interior: 1024         # far field volume
   interior_near: 6144    # refined box around the wing
   inlet: 1024
@@ -155,7 +155,7 @@ custom:
 
   fluid:
     rho: 1.225                    # kg/m^3
-    nu: 1.48e-5                   # m^2/s
+    nu: 0.02          #prvious value: 1.48e-5                   # m^2/s
     V_inf: 15.0                   # m/s
     alpha_deg: 2.0                # angle of attack
 
@@ -202,10 +202,10 @@ custom:
     normalize_by_area: true
     near_field:
       enabled: true
-      upstream: 0.05               # chords ahead of the LE
-      downstream: 0.5             # chords behind the TE  
-      vertical: 0.08              # chords above / below
-      lateral: 0.2                # chords beyond the tip
+      upstream: 1.5               # chords ahead of the LE
+      downstream: 2.5             # chords behind the TE  
+      vertical: 0.75              # chords above / below
+      lateral: 0.4                # chords beyond the tip
 
   loss_weights:
     interior:
@@ -213,7 +213,7 @@ custom:
       momentum_x: 1.0
       momentum_y: 1.0
       momentum_z: 1.0
-    interior_near_multiplier: 2.0 # near-field PDE weights = interior * this
+    interior_near_multiplier: 4.0 # near-field PDE weights = interior * this
     inlet: 2.0
     outlet: 1.0
     walls: 1.0
