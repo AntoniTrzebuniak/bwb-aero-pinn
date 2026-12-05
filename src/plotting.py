@@ -9,10 +9,13 @@ history (`<run_dir>/train/monitors`, `<run_dir>/train/tensorboard`) and writes
     loss_history.png                             aggregated loss + per-constraint components
     forces_history.png                           CL / CD (pressure) vs. optimizer step
     residual_history.png                         mean |PDE residual| vs. step (monitors)
+    debug/**                                     constraint/inferencer + sampling maps
+                                                 (see src/debug_viz.py)
 
 Usage (standalone)::
 
     python -m src.plotting --run-dir outputs/ag25_120cm_run_001 [--eval eval_final]
+    python -m src.debug_viz --run-dir outputs/ag25_120cm_run_001
 """
 
 from __future__ import annotations
@@ -450,6 +453,15 @@ def generate_all(eval_dir: Path, paths: ExperimentPaths, plot_cfg: Optional[Mapp
         except Exception as exc:
             logger.exception("Field plot failed for %s: %s", npz.name, exc)
     written += plot_training_history(paths, plots_dir, cfg, meta)
+
+    # Constraint / inferencer dumps + sampling-batch maps (src/debug_viz.py)
+    try:
+        from src.debug_viz import generate_debug_visualisations
+
+        written += generate_debug_visualisations(eval_dir, paths, plot_cfg)
+    except Exception as exc:
+        logger.exception("Debug visualisations failed: %s", exc)
+
     for p in written:
         logger.info("plot: %s", p)
     return written

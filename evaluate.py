@@ -11,6 +11,7 @@ Writes into `<run_dir>/evaluate/<eval_tag>/` (eval_final | eval_step_XXXXXX | ev
     data/forces.json                    CL, CD, CY (pressure + viscous) and reference data
     data/metadata.json                  date, checkpoint/step, flow conditions, scales
     plots/*.png                         src/plotting.py output (when custom.evaluate.auto_plot)
+    plots/debug/**                      constraint/inferencer dumps + sampling maps (src/debug_viz.py)
 
 Usage
 -----

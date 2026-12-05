@@ -137,7 +137,7 @@ To skalowanie nie jest częścią checkpointu, dlatego `evaluate.py` odtwarza je
 
 ### 3.3. Architektura
 
-Sieć w pełni połączona (MLP) `FullyConnectedArch`:
+Sieć w pełni połączona (MLP) `FullyConnectedArch` (`custom.network.arch: fully_connected`):
 
 - 6 warstw ukrytych po 256 neuronów (332 548 parametrów),
 - aktywacja SiLU: $\sigma(x) = x/(1+e^{-x})$ – gładka ($C^\infty$), więc drugie pochodne potrzebne w członie lepkim są dobrze określone (ReLU miałoby zerową drugą pochodną),
@@ -145,6 +145,8 @@ Sieć w pełni połączona (MLP) `FullyConnectedArch`:
 - warstwa wyjściowa liniowa.
 
 Pochodne liczone są w trybie `graph.func_arch: true` (functorch / `torch.func`), co dla sieci MLP zmniejsza zużycie pamięci o ~40 % (zmierzono: 4,63 GB → 2,66 GB) przy pełnych batchach.
+
+Opcjonalnie `custom.network.arch: fourier` buduje `FourierNetArch`: zanim wejdą do MLP, znormalizowane współrzędne $\hat{x}\in[-1,1]$ (względem tunelu) są rozwijane w cechy Fouriera $\{\sin(2\pi k\hat{x}),\cos(2\pi k\hat{x})\}$ dla częstotliwości $k$ z `fourier_frequencies` (tryb `axis` – osobno dla $x,y,z$, bez iloczynów mieszanych). Celem jest złagodzenie *spectral bias* zwykłego MLP, które najpierw uczy się gładkich, wielkoskalowych składowych i słabo reprezentuje struktury rzędu cięciwy (spiętrzenie na LE, cienka warstwa przyścienna, ślad). Ustawienie zmienia tylko bazę funkcji sieci, nie PDE ani warunki brzegowe.
 
 ### 3.4. Półmodel i odbicie lustrzane
 
