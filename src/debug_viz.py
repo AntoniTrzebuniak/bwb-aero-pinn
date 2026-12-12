@@ -74,9 +74,15 @@ REGION_PHYSICS: Dict[str, str] = {
         "→ 0 (continuity + momentum_x/y/z). Collocation PDE loss."
     ),
     "interior_near_field": (
-        "Refined box around the wing: same PDE residuals as interior, "
-        "usually with a larger loss weight (interior_near_multiplier). "
-        "Concentrates collocation where gradients are steep."
+        "Near-wing PDE collocation (box AABB or smooth SDF-weighted sampling): "
+        "same residuals as interior, usually with a larger loss weight "
+        "(interior_near_multiplier). Concentrates points where gradients are steep."
+    ),
+    "wing_slip": (
+        "Wing surface impermeability n·u*=0 (homotopy stage before no-slip)."
+    ),
+    "freestream_volume": (
+        "Temporary volume Dirichlet u*=u*_inf used to escape the stagnant-slab minimum."
     ),
     "integral_continuity": (
         "Cross-sections x = const: integrated volume flux n·u equals the inlet "
@@ -88,11 +94,13 @@ REGION_COLORS: Dict[str, str] = {
     "inlet": "#1f77b4",
     "outlet": "#ff7f0e",
     "wing_no_slip": "#d62728",
+    "wing_slip": "#e377c2",
     "walls_freestream": "#2ca02c",
     "walls_slip": "#2ca02c",
     "symmetry": "#9467bd",
     "interior": "#7f7f7f",
     "interior_near_field": "#17becf",
+    "freestream_volume": "#bcbd22",
     "integral_continuity": "#8c564b",
 }
 
@@ -171,20 +179,49 @@ def _subsample(pts: np.ndarray, arrays: Dict[str, np.ndarray], n_max: int, rng: 
 
 
 def find_dump_roots(paths: ExperimentPaths) -> List[Tuple[str, Path]]:
-    """`(label, train_subdir)` pairs that contain constraints/ and/or inferencers/."""
+    """`(label, train_subdir)` pairs that contain constraints/ and/or inferencers/.
+
+    Plain `ExperimentSolver` writes into `train/{constraints,inferencers}/`.
+    `ExperimentSequentialSolver` (curriculum / local_minima_escape) writes into
+    per-stage folders such as `train/wing_flow/`, `train/escape_wing_slip/`,
+    `train/stage_02_nu_x1/` — not only the legacy `stage_*` glob.
+    """
     roots: List[Tuple[str, Path]] = []
     train = paths.train
     if not train.is_dir():
         return roots
+
+    skip = {"checkpoints", "monitors", "tensorboard"}
 
     def has_dumps(folder: Path) -> bool:
         return any((folder / name).is_dir() for name in ("constraints", "inferencers", "interferences"))
 
     if has_dumps(train):
         roots.append(("train", train))
-    for stage in sorted(train.glob("stage_*")):
-        if stage.is_dir() and has_dumps(stage):
-            roots.append((stage.name, stage))
+
+    stages = [
+        child
+        for child in sorted(train.iterdir())
+        if child.is_dir() and child.name not in skip and has_dumps(child)
+    ]
+    if not stages:
+        return roots
+
+    def preferred_stage(candidates: List[Path]) -> Path:
+        by_name = {p.name: p for p in candidates}
+        if "wing_flow" in by_name:
+            return by_name["wing_flow"]
+        curriculum = sorted(p for p in candidates if p.name.startswith("stage_"))
+        if curriculum:
+            return curriculum[-1]
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+
+    # When dumps live only under stage dirs, also expose the final stage as
+    # label "train" so plots land in plots/debug/latest/ (same as single-domain runs).
+    if not roots:
+        roots.append(("train", preferred_stage(stages)))
+    for stage in stages:
+        roots.append((stage.name, stage))
     return roots
 
 
@@ -269,22 +306,38 @@ def plot_sampling_batch(
         ax.axhline(z1, color=_color("walls_freestream"), lw=1.2, alpha=0.7, ls="--")
         near = clouds.get("interior_near_field")
         if near is not None and near.size:
+            # Box mode fills a tight AABB; SDF mode spreads with a smooth density
+            # gradient — only draw a hard rectangle when the cloud is compact.
             nx0, nx1 = near[:, 0].min(), near[:, 0].max()
             nz0, nz1 = near[:, 2].min(), near[:, 2].max()
-            ax.add_patch(
-                FancyBboxPatch(
-                    (nx0, nz0),
-                    nx1 - nx0,
-                    nz1 - nz0,
-                    boxstyle="round,pad=0.02",
-                    fill=True,
-                    facecolor=_color("interior_near_field"),
-                    edgecolor=_color("interior_near_field"),
-                    alpha=0.12,
-                    lw=1.0,
-                    label="near-field box",
+            span_x, span_z = nx1 - nx0, nz1 - nz0
+            tunnel_diag = max(x1 - x0, z1 - z0)
+            compact = span_x < 0.55 * tunnel_diag and span_z < 0.55 * tunnel_diag
+            if compact:
+                ax.add_patch(
+                    FancyBboxPatch(
+                        (nx0, nz0),
+                        span_x,
+                        span_z,
+                        boxstyle="round,pad=0.02",
+                        fill=True,
+                        facecolor=_color("interior_near_field"),
+                        edgecolor=_color("interior_near_field"),
+                        alpha=0.12,
+                        lw=1.0,
+                        label="near-field box",
+                    )
                 )
-            )
+            else:
+                ax.plot(
+                    [nx0, nx1, nx1, nx0, nx0],
+                    [nz0, nz0, nz1, nz1, nz0],
+                    color=_color("interior_near_field"),
+                    lw=0.8,
+                    ls=":",
+                    alpha=0.7,
+                    label="near-field SDF extent",
+                )
         box = _airfoil_box(wing)
         if box is not None:
             bx0, bx1, bz0, bz1 = box

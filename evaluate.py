@@ -18,6 +18,7 @@ Usage
     python evaluate.py                                   # latest outputs/<stl>_run_<nr>, final_model.pt
     python evaluate.py run_dir=outputs/ag25_120cm_run_001 checkpoint=checkpoints/step_030000.pt
     python evaluate.py run_dir=outputs/ag25_120cm_run_001 auto_plot=false
+    python evaluate.py run_dir=outputs/... initial_state=true   # also plot step-0 network -> eval_initial/
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import numpy as np
 import pyvista as pv
 import torch
 import trimesh
+from matplotlib.path import Path as MplPath
 from omegaconf import DictConfig, OmegaConf
 
 import src.experiment  # noqa: F401  (registers the `experiment_dir` resolver before Hydra runs)
@@ -47,14 +49,18 @@ from modulus.sym.key import Key
 from modulus.sym.node import Node
 
 from src.case import WingCase, build_case
-from src.experiment import ExperimentPaths, eval_tag_for, load_checkpoint, resolve_checkpoint
+from src.experiment import ExperimentPaths, eval_tag_for, load_checkpoint, peek_checkpoint_meta, resolve_checkpoint
+from src.logging_utils import log_field_diagnostics, setup_run_logging
 from src.model import (
     INPUT_KEYS,
     WallDistanceNet,
+    apply_freestream_init_bias,
+    fit_wall_distance,
     hard_no_slip_enabled,
     make_flow_network,
     make_nodes,
     network_output_shift,
+    set_hard_no_slip_enforced,
 )
 
 logger = logging.getLogger(__name__)
@@ -390,13 +396,23 @@ def export_slice(
     nx, nz = int(resolution[0]), int(resolution[1])
     X, Z = np.meshgrid(np.linspace(x0, x1, nx), np.linspace(z0, z1, nz), indexing="ij")
     pts = np.stack([X.ravel(), np.full(X.size, y_station), Z.ravel()], axis=1)
-
-    # mask points inside the body (half model: the fluid geometry only covers y >= 0)
-    pts_star = pts / s.length
-    y_query = np.abs(pts_star[:, 1:2]) if geo.half_model else pts_star[:, 1:2]
-    sdf_query = {"x": pts_star[:, 0:1], "y": y_query, "z": pts_star[:, 2:3]}
-    in_fluid = geo.fluid.sdf(sdf_query, params={})["sdf"].reshape(-1) > 0.0
     tag = f"eta{eta:.2f}"
+
+    # Inside-airfoil mask from a closed 2D section polygon. Do NOT use geo.fluid.sdf /
+    # Tessellation ray-casting on the structured (X,Z) grid: when the plane y=const
+    # hits STL edges/vertices (e.g. eta=0.25 → y=0.15 m) warp/ray-cast leaks a large
+    # spurious "inside" triangle aft of the TE (white NaN wedge on field plots).
+    section = _section_polyline(mesh_si, y_station)
+    inside_airfoil = _mask_inside_airfoil_2d(X, Z, section, eta=eta, grid_area=(x1 - x0) * (z1 - z0))
+    in_fluid = ~inside_airfoil.reshape(-1)
+    logger.info(
+        "Slice eta=%.2f mask: matplotlib.path.Path(airfoil_poly).contains_points "
+        "(NOT geo.fluid.sdf); inside_airfoil=%d / %d (%.3f%%)",
+        eta,
+        int(inside_airfoil.sum()),
+        inside_airfoil.size,
+        100.0 * float(inside_airfoil.mean()),
+    )
 
     # structured grid (NaN inside the body) -> .npz for src/plotting.py
     fields_all = evaluator.predict_si(pts, gradients=False)
@@ -405,7 +421,6 @@ def export_slice(
         arr = fields_all[k].astype(np.float64).copy()
         arr[~in_fluid] = np.nan
         grid[k] = arr.reshape(nx, nz)
-    section = _section_polyline(mesh_si, y_station)
     np.savez(
         out_dir / f"field_slice_{tag}.npz",
         **grid,
@@ -431,21 +446,79 @@ def export_slice(
     logger.info("Slice eta=%.2f: %d fluid points (%dx%d grid)", eta, pts.shape[0], nx, nz)
 
 
-def _section_polyline(mesh_si: trimesh.Trimesh, y_station: float) -> np.ndarray:
-    """Closed airfoil outline (x, z) at y = y_station, ordered around the contour."""
-    segments, face_idx = trimesh.intersections.mesh_plane(
-        mesh_si, plane_normal=[0.0, 1.0, 0.0], plane_origin=[0.0, y_station, 0.0], return_faces=True
+def _section_polyline(mesh_si: trimesh.Trimesh, y_station: float, tol: float = 1e-6) -> np.ndarray:
+    """Closed airfoil outline (x, z) at y = y_station, ordered around the contour.
+
+    Retries with a tiny plane offset when the cut hits a degenerate STL edge and
+    returns an open / empty section.
+    """
+    offsets = (0.0, tol, -tol, 5.0 * tol, -5.0 * tol)
+    best = np.zeros((0, 2))
+    for dy in offsets:
+        y0 = float(y_station + dy)
+        segments, face_idx = trimesh.intersections.mesh_plane(
+            mesh_si, plane_normal=[0.0, 1.0, 0.0], plane_origin=[0.0, y0, 0.0], return_faces=True
+        )
+        if len(segments) == 0:
+            continue
+        pts = np.asarray(segments).reshape(-1, 3)[:, [0, 2]]
+        normals_z = np.repeat(np.asarray(mesh_si.face_normals[face_idx])[:, 2], 2)
+        pts, idx = np.unique(np.round(pts, 9), axis=0, return_index=True)
+        upper = normals_z[idx] >= 0.0
+        if not np.any(upper) or not np.any(~upper):
+            continue
+        up = pts[upper][np.argsort(pts[upper][:, 0])]
+        lo = pts[~upper][np.argsort(pts[~upper][:, 0])[::-1]]
+        closed = np.vstack([up, lo, up[:1]])
+        if len(closed) > len(best):
+            best = closed
+            if dy != 0.0:
+                logger.info(
+                    "section polyline at y=%.6f m used offset %+g m (STL edge-safe fallback)",
+                    y_station,
+                    dy,
+                )
+        # prefer a clearly closed loop with both surfaces
+        if len(up) >= 3 and len(lo) >= 3:
+            return closed
+    return best
+
+
+def _mask_inside_airfoil_2d(
+    X: np.ndarray,
+    Z: np.ndarray,
+    section_xz: np.ndarray,
+    *,
+    eta: float,
+    grid_area: float,
+) -> np.ndarray:
+    """Boolean mask (nx, nz): True inside the airfoil polygon on the slice plane."""
+    if section_xz is None or len(section_xz) < 3:
+        logger.warning("eta=%.2f: empty airfoil section - no interior mask applied", eta)
+        return np.zeros(X.shape, dtype=bool)
+    poly = np.asarray(section_xz, dtype=np.float64)
+    if not np.allclose(poly[0], poly[-1]):
+        poly = np.vstack([poly, poly[:1]])
+    # shoelace area of the 2D section (m^2)
+    area_poly = 0.5 * float(np.abs(np.dot(poly[:-1, 0], poly[1:, 1]) - np.dot(poly[:-1, 1], poly[1:, 0])))
+    path = MplPath(poly, closed=True)
+    pts2 = np.column_stack([X.ravel(), Z.ravel()])
+    inside = path.contains_points(pts2, radius=1e-12).reshape(X.shape)
+    frac = float(inside.mean())
+    # Physical airfoil section is << grid window; a huge mask is almost always a bad polygon.
+    if frac > 0.05 or (grid_area > 0 and area_poly > 0.2 * grid_area):
+        raise AssertionError(
+            f"eta={eta:.2f}: airfoil mask covers {100*frac:.2f}% of the slice "
+            f"(poly area {area_poly:.4g} m^2 vs grid {grid_area:.4g} m^2) - refusing bogus section"
+        )
+    logger.info(
+        "eta=%.2f airfoil Path mask: %d points (%.3f%%), section area=%.4g m^2",
+        eta,
+        int(inside.sum()),
+        100.0 * frac,
+        area_poly,
     )
-    if len(segments) == 0:
-        return np.zeros((0, 2))
-    pts = np.asarray(segments).reshape(-1, 3)[:, [0, 2]]
-    normals_z = np.repeat(np.asarray(mesh_si.face_normals[face_idx])[:, 2], 2)
-    pts, idx = np.unique(np.round(pts, 9), axis=0, return_index=True)
-    upper = normals_z[idx] >= 0.0
-    up = pts[upper][np.argsort(pts[upper][:, 0])]  # LE -> TE along the upper surface
-    lo = pts[~upper][np.argsort(pts[~upper][:, 0])[::-1]]  # TE -> LE along the lower surface
-    closed = np.vstack([up, lo, up[:1]]) if len(up) and len(lo) else pts
-    return closed
+    return inside
 
 
 def inlet_pressure_check(evaluator: FlowEvaluator, case: WingCase, n: int = 2048) -> Dict[str, float]:
@@ -476,6 +549,7 @@ _SNAPSHOT_GROUPS = (
     ("custom", "nondim"),
     ("custom", "tunnel"),
     ("custom", "network"),
+    ("custom", "local_minima_escape"),
 )
 
 
@@ -517,12 +591,146 @@ def _cli_shortcuts(argv: List[str]) -> List[str]:
         "run_dir": "custom.experiment.run_dir",
         "checkpoint": "custom.evaluate.checkpoint",
         "auto_plot": "custom.evaluate.auto_plot",
+        "initial_state": "custom.evaluate.initial_state",
     }
     out = []
     for arg in argv:
         key, sep, value = arg.partition("=")
         out.append(f"{aliases[key]}={value}" if sep and key in aliases else arg)
     return out
+
+
+def _escape_cfg(cfg: DictConfig) -> DictConfig:
+    return cfg.custom.get("local_minima_escape") or OmegaConf.create({})
+
+
+def build_initial_flow_network(cfg: DictConfig, case: WingCase):
+    """Rebuild the flow network exactly as at training step 0 (before any optimiser step).
+
+    Mirrors ``train.py``: freestream Key offset / ``init_bias`` / ``residual_shift``,
+    optional hard no-slip (fitted wall-distance net), HN factor disabled when a
+    freestream warmup or wing-slip homotopy would run first.
+    """
+    from modulus.sym.models.arch import Arch
+
+    escape = _escape_cfg(cfg)
+    fs = escape.get("freestream_start") or {}
+    wh = escape.get("wing_homotopy") or {}
+    fs_mode = str(fs.get("mode", "")).lower() if bool(fs.get("enabled", False)) else ""
+
+    # Do not mutate cfg — checkpoint eval may still need freestream_offset from the snapshot.
+    output_shift = network_output_shift(cfg, case.scales)
+    if fs_mode == "residual_shift":
+        output_shift = case.scales.inflow_star
+        logger.info(
+            "initial_state residual_shift: Key offset %s",
+            [round(float(v), 6) for v in output_shift],
+        )
+    elif fs_mode == "init_bias":
+        if bool(cfg.custom.network.get("freestream_offset", False)):
+            logger.info("initial_state init_bias: Key freestream_offset ignored (bias alone sets u_inf)")
+        output_shift = None
+
+    input_bounds = case.geometry.tunnel_bounds if bool(cfg.custom.tunnel.normalise_network_inputs) else None
+    distance_net = None
+    if hard_no_slip_enabled(cfg):
+        logger.info("initial_state: fitting wall-distance net (hard_no_slip)")
+        distance_net = fit_wall_distance(
+            case.geometry.mesh, case.geometry.tunnel_bounds, case.geometry.wing.sdf
+        )
+
+    flow_net: Arch = make_flow_network(
+        cfg,
+        input_bounds=input_bounds,
+        output_shift=output_shift,
+        distance_net=distance_net,
+    )
+
+    if hard_no_slip_enabled(cfg) and (
+        fs_mode == "warmup_constraint" or bool(wh.get("enabled", False))
+    ):
+        set_hard_no_slip_enforced(flow_net, False)
+        logger.info("initial_state: hard no-slip factor off (warmup / wing_homotopy)")
+
+    if fs_mode == "init_bias":
+        apply_freestream_init_bias(
+            flow_net,
+            case.scales.inflow_star,
+            float(fs.get("bias_weight_scale", 0.01)),
+            assume_no_output_shift=True,
+        )
+        logger.info("initial_state: applied init_bias (bias_weight_scale=%s)", fs.get("bias_weight_scale", 0.01))
+    elif fs_mode == "warmup_constraint":
+        logger.info(
+            "initial_state warmup_constraint: random MLP%s (warmup has not run yet)",
+            " + freestream_offset" if output_shift is not None else "",
+        )
+    elif not fs_mode:
+        logger.info(
+            "initial_state: random MLP%s",
+            " + freestream_offset" if output_shift is not None else "",
+        )
+
+    return flow_net, fs_mode
+
+
+def evaluate_initial_state(cfg: DictConfig, case: WingCase, paths: ExperimentPaths, ev_cfg: DictConfig) -> Path:
+    """Export field_slice data + plots for the step-0 network into ``evaluate/eval_initial/``."""
+    flow_net, fs_mode = build_initial_flow_network(cfg, case)
+    nodes = make_nodes(flow_net, case.scales)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    flow_net.to(device).eval()
+
+    eval_dir = paths.eval_dir("eval_initial")
+    data_dir, plots_dir = eval_dir / "data", eval_dir / "plots"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("initial_state -> %s (freestream_start.mode=%r)", eval_dir, fs_mode or None)
+
+    evaluator = FlowEvaluator(
+        nodes, case, batch_size=int(ev_cfg.batch_size), mirror=bool(ev_cfg.get("mirror_half_model", True))
+    )
+    mesh_si = _full_mesh_si(case)
+    stations = [float(e) for e in ev_cfg.span_stations]
+    for eta in stations:
+        export_slice(evaluator, case, mesh_si, data_dir, eta, ev_cfg.slice_resolution, ev_cfg.slice_margin)
+
+    meta = {
+        "evaluated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "experiment": paths.root.name,
+        "run_dir": str(paths.root),
+        "initial_state": True,
+        "freestream_start_mode": fs_mode or None,
+        "checkpoint": {"path": None, "step": 0, "stage": "initial"},
+        "flow": {
+            "V_inf_m_s": case.conditions.V_inf,
+            "alpha_deg": case.conditions.alpha_deg,
+            "Re_chord": case.reynolds,
+            "u_inf_m_s": list(case.conditions.velocity),
+        },
+        "evaluate_config": OmegaConf.to_container(ev_cfg, resolve=True),
+    }
+    (data_dir / "metadata.json").write_text(json.dumps(meta, indent=2, default=str))
+
+    if bool(ev_cfg.get("auto_plot", True)):
+        try:
+            from src.plotting import DEFAULT_PLOT_CFG, plot_field_slice
+
+            pcfg = dict(DEFAULT_PLOT_CFG)
+            plots_cfg = ev_cfg.get("plots", None)
+            if plots_cfg is not None:
+                pcfg.update({k: plots_cfg[k] for k in plots_cfg.keys()})
+            written = []
+            for npz in sorted(data_dir.glob("field_slice_eta*.npz")):
+                out = plot_field_slice(npz, plots_dir, pcfg, meta)
+                if out is not None:
+                    written.append(out)
+                    logger.info("initial_state plot: %s", out.relative_to(paths.root))
+            logger.info("initial_state: %d field_slice plot(s) in %s", len(written), plots_dir)
+        except Exception as exc:
+            logger.exception("initial_state plot generation failed: %s", exc)
+
+    return eval_dir
 
 
 def write_metadata(
@@ -590,18 +798,49 @@ def write_metadata(
 @modulus.sym.main(config_path="conf", config_name="config")
 def run(cfg: ModulusConfig) -> None:
     paths = ExperimentPaths.from_run_dir(os.getcwd())  # Hydra chdir'ed into the experiment folder
+    setup_run_logging(paths.root / "evaluate.log")
     snapshot = apply_training_snapshot(cfg, paths)
     ev_cfg = cfg.custom.evaluate
 
-    checkpoint = resolve_checkpoint(paths, ev_cfg.get("checkpoint", None))
     case = build_case(cfg)
+    if bool(ev_cfg.get("initial_state", False)):
+        evaluate_initial_state(cfg, case, paths, ev_cfg)
+
+    checkpoint = resolve_checkpoint(paths, ev_cfg.get("checkpoint", None))
     input_bounds = case.geometry.tunnel_bounds if bool(cfg.custom.tunnel.normalise_network_inputs) else None
-    # weights of the frozen distance net come from the checkpoint
+
+    # Key freestream offset resolution:
+    # - residual_shift_active=True  → force Key offset from inflow_star (timed/permanent residual_shift)
+    # - residual_shift_active=False → NOT "disable offset". After a completed fold train.py also sets
+    #   freestream_offset=false in config_snapshot; permanent freestream_offset runs still store
+    #   residual_shift_active=False, so we must honour custom.network.freestream_offset from the snapshot.
+    peek = peek_checkpoint_meta(checkpoint)
+    if bool(peek.get("residual_shift_active", False)):
+        inflow = peek.get("inflow_star") or case.scales.inflow_star
+        output_shift = [float(v) for v in inflow]
+        logger.info(
+            "Checkpoint residual_shift_active=true — rebuilding with Key offset %s",
+            [round(v, 6) for v in output_shift],
+        )
+    else:
+        output_shift = network_output_shift(cfg, case.scales)
+        if output_shift is not None:
+            logger.info(
+                "Key freestream_offset from config_snapshot (residual_shift_active=%s): %s",
+                peek.get("residual_shift_active", "absent"),
+                [round(float(v), 6) for v in output_shift],
+            )
+        else:
+            logger.info(
+                "No Key freestream offset (freestream_offset=false, residual_shift_active=%s)",
+                peek.get("residual_shift_active", "absent"),
+            )
+
     distance_net = WallDistanceNet(case.geometry.tunnel_bounds) if hard_no_slip_enabled(cfg) else None
     flow_net = make_flow_network(
         cfg,
         input_bounds=input_bounds,
-        output_shift=network_output_shift(cfg, case.scales),
+        output_shift=output_shift,
         distance_net=distance_net,
     )
     nodes = make_nodes(flow_net, case.scales)
@@ -616,6 +855,7 @@ def run(cfg: ModulusConfig) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     plots_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Experiment %s | checkpoint %s (step %s) -> %s", paths.root.name, checkpoint.name, step, eval_dir)
+    log_field_diagnostics(flow_net, case, f"evaluate {checkpoint.name}")
 
     evaluator = FlowEvaluator(
         nodes, case, batch_size=int(ev_cfg.batch_size), mirror=bool(ev_cfg.get("mirror_half_model", True))

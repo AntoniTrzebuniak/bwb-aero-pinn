@@ -420,9 +420,14 @@ def build_domain(
 
     near_bounds = None
     if cfg_near_field is not None and bool(cfg_near_field.get("enabled", False)):
-        near_bounds = _near_field_bounds(
-            wing_bounds, tunnel_bounds, chord_star, cfg_near_field, half_model
-        )
+        mode = str(cfg_near_field.get("mode", "box")).lower()
+        # AABB only for legacy box sampling / monitors; sdf mode needs no hard box.
+        if mode == "box":
+            near_bounds = _near_field_bounds(
+                wing_bounds, tunnel_bounds, chord_star, cfg_near_field, half_model
+            )
+        elif mode != "sdf":
+            logger.warning("Unknown near_field.mode '%s' - expected 'box' or 'sdf'", mode)
 
     criteria = _face_criteria(tunnel_bounds, half_model)
 

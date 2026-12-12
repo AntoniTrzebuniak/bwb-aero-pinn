@@ -235,6 +235,17 @@ def milestone_name(step: int, stage: Optional[str] = None) -> str:
     return f"{stage}_{base}" if stage else base
 
 
+def peek_checkpoint_meta(path: Path, map_location: Any = "cpu") -> Dict[str, Any]:
+    """Read checkpoint metadata without loading weights into a model."""
+    payload = torch.load(path, map_location=map_location, weights_only=False)
+    if isinstance(payload, dict) and "model_state_dict" in payload:
+        meta = {k: v for k, v in payload.items() if k != "model_state_dict"}
+    else:
+        meta = {"step": step_from_modulus_dir(path.parent)}
+    meta["path"] = str(path)
+    return meta
+
+
 def load_checkpoint(model: torch.nn.Module, path: Path, map_location: Any = "cpu") -> Dict[str, Any]:
     """Load either a milestone `.pt` (dict) or a raw Modulus `*.pth` state dict."""
     payload = torch.load(path, map_location=map_location, weights_only=False)

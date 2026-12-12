@@ -93,7 +93,7 @@ scheduler:
   decay_steps: 2000
 
 training:
-  max_steps: 50000
+  max_steps: 100000
   grad_agg_freq: 1
   rec_results_freq: 2000      # inferencers / monitors
   rec_constraint_freq: 10000  # dumps constraint point clouds (.vtp) - large
@@ -110,7 +110,7 @@ batch_size:
   # Scales every size below by this factor (rounded, min 1 if the base is > 0).
   # CLI: python train.py batch_size.multiplier=0.5
   multiplier: 1
-  interior: 1024         # far field volume
+  interior:   1024       # far field volume
   interior_near: 6144    # refined box around the wing
   inlet: 1024
   outlet: 1024
@@ -128,11 +128,11 @@ batch_size:
 custom:
   experiment:
     outputs_root: outputs         # experiments live in <outputs_root>/<stl_name>_run_<nr>
-    name: null                    # manual folder name instead of auto numbering
+    name: ag25_120cm_run_015     # manual folder name instead of auto numbering
     resume: false                 # train.py: continue an existing experiment ...
     resume_dir: null              # ... located here, e.g. outputs/ag25_120cm_run_001
     run_dir: null                 # evaluate.py: experiment to evaluate (default: latest)
-    save_milestone_freq: 10000    # train/checkpoints/step_XXXXXX.pt (never overwritten)
+    save_milestone_freq: 1000    # train/checkpoints/step_XXXXXX.pt (never overwritten)
 
   geometry:
     stl_path: "geometry/ag25 - 120cm.stl"
@@ -155,7 +155,7 @@ custom:
 
   fluid:
     rho: 1.225                    # kg/m^3
-    nu: 0.02          #prvious value: 1.48e-5                   # m^2/s
+    nu: 1.48e-5          #prvious value: 0.02                   # m^2/s
     V_inf: 15.0                   # m/s
     alpha_deg: 2.0                # angle of attack
 
@@ -214,10 +214,40 @@ custom:
     normalize_by_area: true
     near_field:
       enabled: true
+      mode: sdf                   # "box" (legacy AABB) | "sdf" (smooth distance decay)
+      # ---- mode: sdf ------------------------------------------------------- #
+      sdf_decay: exp              # "exp" | "power"
+      decay_length: 0.4           # chords; p ~ exp(-d / decay_length) + base_prob
+      eps: 0.03                   # chords; power: 1/(d+eps)^gamma + base_prob
+      gamma: 1.5
+      base_prob: 0.05             # floor density in the far field (no hard cut-off)
+      candidate_multiplier: 6     # candidates drawn before weighted resampling
+      wake_boost: 0.0             # extra weight for x > TE and |z| small (wake belt)
+      # ---- mode: box (backwards compatible) -------------------------------- #
       upstream: 1.5               # chords ahead of the LE
-      downstream: 2.5             # chords behind the TE  
+      downstream: 2.5             # chords behind the TE
       vertical: 0.75              # chords above / below
       lateral: 0.4                # chords beyond the tip
+
+  # Escape routes for the stagnant-slab / bypass local minimum (u≈0 upstream).
+  # Stages run through ExperimentSequentialSolver with per-stage max_steps.
+  # Order when several are on: freestream_start -> wing_homotopy -> main/curriculum.
+  local_minima_escape:
+    freestream_start:
+      enabled: true
+      mode: warmup_constraint             # "warmup_constraint" | "init_bias" | "residual_shift"
+      steps: 2000                 # warmup / residual_shift duration (null/<=0 => permanent residual_shift)
+      weight: 2.0                 # Dirichlet weight for warmup volume / outer walls
+      bias_weight_scale: 0.01     # final-layer weight scale for init_bias
+      # warmup_constraint only: supervised freestream fit with NO wing_no_slip and NO NS residuals.
+      # If true, also enforce n·u*=0 on the wing during warmup (still no no-slip / no PDE).
+      warmup_include_wing_slip: false
+    wing_homotopy:
+      enabled: true
+      slip_steps: 10000           # wing: n·u*=0, then switch to no-slip
+      slip_weight: 2.0
+      noslip_ramp_steps: 0        # optional weak no-slip bridge before full wing_no_slip
+      noslip_ramp_weight: 0.5
 
   loss_weights:
     interior:
@@ -252,6 +282,10 @@ custom:
     # CLI shortcut: python evaluate.py run_dir=outputs/ag25_120cm_run_001 checkpoint=checkpoints/step_030000.pt
     checkpoint: null
     auto_plot: true                   # run src/plotting.py after the evaluation
+    # Fresh step-0 network (freestream_start init / freestream_offset) ->
+    # evaluate/eval_initial/data/field_slice_*.npz + plots/field_slice_*.png (same layout).
+    # CLI: initial_state=true
+    initial_state: true
     plots:
       dpi: 300
       cmap: viridis

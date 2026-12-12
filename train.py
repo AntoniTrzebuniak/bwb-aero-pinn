@@ -43,6 +43,7 @@ from modulus.sym.domain.constraint import (
     Constraint,
     IntegralBoundaryConstraint,
     PointwiseBoundaryConstraint,
+    PointwiseConstraint,
     PointwiseInteriorConstraint,
 )
 from modulus.sym.geometry.primitives_3d import Plane
@@ -62,13 +63,19 @@ from src.experiment import (
     step_from_modulus_dir,
     write_config_snapshot,
 )
+from src.logging_utils import log_field_diagnostics, log_optimizer_lr, setup_run_logging
 from src.model import (
+    FLOW_NETWORK_NAME,
+    apply_freestream_init_bias,
     fit_wall_distance,
+    fold_output_shift_into_bias,
     hard_no_slip_enabled,
     make_flow_network,
     make_nodes,
     network_output_shift,
+    set_hard_no_slip_enforced,
 )
+from src.sampling import near_field_mode, sample_near_field_sdf
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +173,22 @@ def normalize_constraint_by_area(
     return result
 
 
-def add_constraints(domain: Domain, nodes: List[Node], case: WingCase, cfg: DictConfig) -> None:
+def add_constraints(
+    domain: Domain,
+    nodes: List[Node],
+    case: WingCase,
+    cfg: DictConfig,
+    *,
+    wing_mode: str = "no_slip",
+    wing_weight: Optional[float] = None,
+    freestream_volume: bool = False,
+    freestream_volume_weight: float = 2.0,
+) -> None:
+    """Assemble BC + PDE constraints.
+
+    `wing_mode`: "no_slip" | "slip" | "none"
+    `freestream_volume`: auxiliary volume Dirichlet u*=u*_inf (warmup escape).
+    """
     geo = case.geometry
     crit = geo.criteria
     sampling = cfg.custom.sampling
@@ -177,6 +199,7 @@ def add_constraints(domain: Domain, nodes: List[Node], case: WingCase, cfg: Dict
     )
     normalize = bool(sampling.get("normalize_by_area", False))
     u_in, v_in, w_in = case.scales.inflow_star
+    w_wing = float(lw.wing if wing_weight is None else wing_weight)
 
     def register(constraint: Constraint, name: str, targets: Mapping[str, float], batch_size: int) -> None:
         """Add the constraint; `targets` are the per-batch weights from `custom.loss_weights`."""
@@ -218,22 +241,43 @@ def add_constraints(domain: Domain, nodes: List[Node], case: WingCase, cfg: Dict
         _batch_size(cfg, "outlet"),
     )
 
-    # ---- wing surface: no-slip ------------------------------------------- #
-    wing_w = _const_weights(["u", "v", "w"], lw.wing)
-    register(
-        PointwiseBoundaryConstraint(
-            nodes=nodes,
-            geometry=geo.wing,
-            outvar={"u": 0.0, "v": 0.0, "w": 0.0},
-            batch_size=_batch_size(cfg, "wing"),
-            criteria=crit.wing,
-            lambda_weighting=wing_w,
-            **common,
-        ),
-        "wing_no_slip",
-        wing_w,
-        _batch_size(cfg, "wing"),
-    )
+    # ---- wing surface: slip / no-slip / omitted --------------------------- #
+    if wing_mode == "no_slip":
+        wing_w = _const_weights(["u", "v", "w"], w_wing)
+        register(
+            PointwiseBoundaryConstraint(
+                nodes=nodes,
+                geometry=geo.wing,
+                outvar={"u": 0.0, "v": 0.0, "w": 0.0},
+                batch_size=_batch_size(cfg, "wing"),
+                criteria=crit.wing,
+                lambda_weighting=wing_w,
+                **common,
+            ),
+            "wing_no_slip",
+            wing_w,
+            _batch_size(cfg, "wing"),
+        )
+    elif wing_mode == "slip":
+        slip_w = _const_weights(["normal_dot_vel"], w_wing)
+        register(
+            PointwiseBoundaryConstraint(
+                nodes=nodes,
+                geometry=geo.wing,
+                outvar={"normal_dot_vel": 0.0},
+                batch_size=_batch_size(cfg, "wing"),
+                criteria=crit.wing,
+                lambda_weighting=slip_w,
+                **common,
+            ),
+            "wing_slip",
+            slip_w,
+            _batch_size(cfg, "wing"),
+        )
+    elif wing_mode == "none":
+        pass
+    else:
+        raise ValueError(f"Unknown wing_mode '{wing_mode}'")
 
     # ---- tunnel walls: slip (n.u = 0) or free-stream Dirichlet ------------ #
     wall_bc = str(cfg.custom.tunnel.wall_bc).lower()
@@ -306,24 +350,210 @@ def add_constraints(domain: Domain, nodes: List[Node], case: WingCase, cfg: Dict
         _batch_size(cfg, "interior"),
     )
 
-    if geo.near_field_bounds is not None and _batch_size(cfg, "interior_near") > 0:
+    nf_cfg = sampling.get("near_field", {}) or {}
+    near_bs = _batch_size(cfg, "interior_near")
+    if bool(nf_cfg.get("enabled", False)) and near_bs > 0:
         near_w = pde_targets(float(lw.get("interior_near_multiplier", 1.0)))
+        mode = near_field_mode(nf_cfg)
+        if mode == "sdf":
+            n_total = near_bs * int(sampling.batch_per_epoch)
+            invar_nf, _stats = sample_near_field_sdf(case, nf_cfg, n_total)
+            outvar_nf = {k: np.zeros((n_total, 1), dtype=np.float32) for k in pde_keys}
+            # equal pointwise lambdas; normalize_by_area sets the batch total
+            lambda_nf = {k: np.full((n_total, 1), float(near_w[k]), dtype=np.float32) for k in pde_keys}
+            register(
+                PointwiseConstraint.from_numpy(
+                    nodes=nodes,
+                    invar=invar_nf,
+                    outvar=outvar_nf,
+                    batch_size=near_bs,
+                    lambda_weighting=lambda_nf,
+                ),
+                "interior_near_field",
+                near_w,
+                near_bs,
+            )
+        elif mode == "box":
+            if geo.near_field_bounds is None:
+                logger.warning("near_field.mode=box but near_field_bounds is None - skipping interior_near")
+            else:
+                register(
+                    PointwiseInteriorConstraint(
+                        nodes=nodes,
+                        geometry=geo.fluid,
+                        outvar=pde_outvar,
+                        batch_size=near_bs,
+                        bounds=geo.near_field_bounds.as_sympy_bounds(),
+                        lambda_weighting=pde_lambdas(near_w),
+                        **common,
+                    ),
+                    "interior_near_field",
+                    near_w,
+                    near_bs,
+                )
+        else:
+            raise ValueError(f"Unknown near_field.mode '{mode}' (use 'box' or 'sdf')")
+
+    # Legacy auxiliary volume Dirichlet (prefer build_freestream_warmup_domain).
+    if freestream_volume:
+        fs_bs = max(_batch_size(cfg, "interior"), 256)
+        fs_w = _const_weights(["u", "v", "w"], float(freestream_volume_weight))
         register(
             PointwiseInteriorConstraint(
                 nodes=nodes,
                 geometry=geo.fluid,
-                outvar=pde_outvar,
-                batch_size=_batch_size(cfg, "interior_near"),
-                bounds=geo.near_field_bounds.as_sympy_bounds(),
-                lambda_weighting=pde_lambdas(near_w),
+                outvar={"u": u_in, "v": v_in, "w": w_in},
+                batch_size=fs_bs,
+                lambda_weighting=fs_w,
                 **common,
             ),
-            "interior_near_field",
-            near_w,
-            _batch_size(cfg, "interior_near"),
+            "freestream_volume",
+            fs_w,
+            fs_bs,
         )
 
     add_integral_continuity(domain, nodes, case, cfg)
+
+
+def build_freestream_warmup_domain(
+    case: WingCase,
+    cfg: DictConfig,
+    flow_net: Arch,
+    *,
+    name: str = "escape_freestream_warmup",
+    weight: float = 2.0,
+    include_wing_slip: bool = False,
+) -> Domain:
+    """Supervised freestream fit only — no wing_no_slip and no Navier–Stokes residuals.
+
+    Targets u*=u*_inf, p*=0 in the fluid volume and on the outer tunnel faces so
+    the network leaves the stage near uniform freestream instead of being pulled
+    toward a stagnant wing BC / PDE trap.
+    """
+    geo = case.geometry
+    crit = geo.criteria
+    sampling = cfg.custom.sampling
+    common = dict(
+        batch_per_epoch=int(sampling.batch_per_epoch),
+        quasirandom=bool(sampling.quasirandom),
+    )
+    normalize = bool(sampling.get("normalize_by_area", False))
+    u_in, v_in, w_in = case.scales.inflow_star
+    # Flow network only — no PDE / NormalDotVec unless wing slip is requested.
+    if include_wing_slip:
+        nodes = make_nodes(flow_net, case.scales)
+    else:
+        nodes = [flow_net.make_node(name=FLOW_NETWORK_NAME)]
+    domain = Domain(name=name)
+
+    def register(constraint: Constraint, cname: str, targets: Mapping[str, float], batch_size: int) -> None:
+        if normalize:
+            normalize_constraint_by_area(constraint, targets, cname, batch_size)
+        domain.add_constraint(constraint, cname)
+
+    vel_p = {"u": u_in, "v": v_in, "w": w_in, "p": 0.0}
+    vel = {"u": u_in, "v": v_in, "w": w_in}
+    w = float(weight)
+
+    vol_bs = max(_batch_size(cfg, "interior"), 256)
+    vol_w = _const_weights(list(vel_p.keys()), w)
+    register(
+        PointwiseInteriorConstraint(
+            nodes=nodes,
+            geometry=geo.fluid,
+            outvar=dict(vel_p),
+            batch_size=vol_bs,
+            lambda_weighting=vol_w,
+            **common,
+        ),
+        "freestream_volume",
+        vol_w,
+        vol_bs,
+    )
+
+    for face_name, criteria, outvar, bs_name in (
+        ("freestream_inlet", crit.inlet, vel, "inlet"),
+        ("freestream_walls", crit.walls, vel, "walls"),
+    ):
+        bs = max(_batch_size(cfg, bs_name), 64)
+        tw = _const_weights(list(outvar.keys()), w)
+        register(
+            PointwiseBoundaryConstraint(
+                nodes=nodes,
+                geometry=geo.fluid,
+                outvar=dict(outvar),
+                batch_size=bs,
+                criteria=criteria,
+                lambda_weighting=tw,
+                **common,
+            ),
+            face_name,
+            tw,
+            bs,
+        )
+
+    out_bs = max(_batch_size(cfg, "outlet"), 64)
+    out_w = _const_weights(["p", "u", "v", "w"], w)
+    register(
+        PointwiseBoundaryConstraint(
+            nodes=nodes,
+            geometry=geo.fluid,
+            outvar=dict(vel_p),
+            batch_size=out_bs,
+            criteria=crit.outlet,
+            lambda_weighting=out_w,
+            **common,
+        ),
+        "freestream_outlet",
+        out_w,
+        out_bs,
+    )
+
+    if geo.half_model and crit.symmetry is not None:
+        # Keep mirror plane consistent with freestream (v*=0).
+        sym_out = {"v": 0.0}
+        sym_bs = max(_batch_size(cfg, "symmetry"), 64)
+        sym_w = _const_weights(["v"], w)
+        register(
+            PointwiseBoundaryConstraint(
+                nodes=nodes,
+                geometry=geo.fluid,
+                outvar=sym_out,
+                batch_size=sym_bs,
+                criteria=crit.symmetry,
+                lambda_weighting=sym_w,
+                **common,
+            ),
+            "freestream_symmetry",
+            sym_w,
+            sym_bs,
+        )
+
+    if include_wing_slip:
+        slip_bs = max(_batch_size(cfg, "wing"), 64)
+        slip_w = _const_weights(["normal_dot_vel"], w)
+        register(
+            PointwiseBoundaryConstraint(
+                nodes=nodes,
+                geometry=geo.wing,
+                outvar={"normal_dot_vel": 0.0},
+                batch_size=slip_bs,
+                criteria=crit.wing,
+                lambda_weighting=slip_w,
+                **common,
+            ),
+            "wing_slip",
+            slip_w,
+            slip_bs,
+        )
+
+    logger.info(
+        "Freestream warmup domain '%s': constraints=%s (no wing_no_slip, no PDE residuals)%s",
+        name,
+        sorted(domain.constraints.keys()),
+        " + wing_slip" if include_wing_slip else "",
+    )
+    return domain
 
 
 def add_integral_continuity(domain: Domain, nodes: List[Node], case: WingCase, cfg: DictConfig) -> None:
@@ -494,14 +724,185 @@ def add_inferencers(domain: Domain, nodes: List[Node], case: WingCase, cfg: Dict
 # Domain factory
 # --------------------------------------------------------------------------- #
 def build_training_domain(
-    case: WingCase, cfg: DictConfig, flow_net: Arch, name: str, nu_multiplier: float = 1.0
+    case: WingCase,
+    cfg: DictConfig,
+    flow_net: Arch,
+    name: str,
+    nu_multiplier: float = 1.0,
+    *,
+    wing_mode: str = "no_slip",
+    wing_weight: Optional[float] = None,
+    freestream_volume: bool = False,
+    freestream_volume_weight: float = 2.0,
 ) -> Domain:
     nodes = make_nodes(flow_net, case.scales, nu_multiplier=nu_multiplier)
     domain = Domain(name=name)
-    add_constraints(domain, nodes, case, cfg)
+    add_constraints(
+        domain,
+        nodes,
+        case,
+        cfg,
+        wing_mode=wing_mode,
+        wing_weight=wing_weight,
+        freestream_volume=freestream_volume,
+        freestream_volume_weight=freestream_volume_weight,
+    )
     add_monitors(domain, nodes, case, cfg)
     add_inferencers(domain, nodes, case, cfg)
     return domain
+
+
+def _escape_cfg(cfg: DictConfig) -> DictConfig:
+    return cfg.custom.get("local_minima_escape") or OmegaConf.create({})
+
+
+def _overwrite_config_snapshot(cfg: DictConfig, paths: ExperimentPaths) -> None:
+    """Force-update `config_snapshot.yaml` (unlike resume=True which writes a sidecar)."""
+    try:
+        container = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=False)
+    except Exception:
+        container = OmegaConf.to_container(cfg, resolve=False)
+    if isinstance(container, dict):
+        container.pop("hydra", None)
+    OmegaConf.save(OmegaConf.create(container), paths.config_snapshot)
+
+
+def build_stage_plan(
+    case: WingCase,
+    cfg: DictConfig,
+    flow_net: Arch,
+) -> List[Tuple[int, Domain, Optional[str]]]:
+    """Ordered (max_steps, domain, post_hook_name) stages for SequentialSolver.
+
+    Order: optional freestream_start warmup -> wing_homotopy -> main / curriculum.
+    `post_hook_name` is run *after* that stage finishes (e.g. fold residual shift).
+    """
+    escape = _escape_cfg(cfg)
+    fs = escape.get("freestream_start") or {}
+    wh = escape.get("wing_homotopy") or {}
+    stages: List[Tuple[int, Domain, Optional[str]]] = []
+
+    if bool(fs.get("enabled", False)):
+        fs_mode_plan = str(fs.get("mode", "")).lower()
+        known_fs = {"warmup_constraint", "init_bias", "residual_shift"}
+        if fs_mode_plan not in known_fs:
+            logger.warning(
+                "freestream_start.enabled=true but mode=%r is unknown (expected one of %s) — "
+                "no freestream_start stage/init will run",
+                fs.get("mode"),
+                sorted(known_fs),
+            )
+        elif fs_mode_plan == "warmup_constraint":
+            steps = int(fs.get("steps") or 0)
+            if steps > 0:
+                stages.append(
+                    (
+                        steps,
+                        build_freestream_warmup_domain(
+                            case,
+                            cfg,
+                            flow_net,
+                            name="escape_freestream_warmup",
+                            weight=float(fs.get("weight", 2.0)),
+                            include_wing_slip=bool(fs.get("warmup_include_wing_slip", False)),
+                        ),
+                        None,
+                    )
+                )
+                logger.info(
+                    "Stage escape_freestream_warmup: %d steps (supervised freestream only; no wing_no_slip / no PDE)",
+                    steps,
+                )
+            else:
+                logger.warning("freestream_start.mode=warmup_constraint but steps<=0 — skipping warmup stage")
+
+    if bool(wh.get("enabled", False)):
+        slip_steps = int(wh.get("slip_steps") or 0)
+        if slip_steps > 0:
+            stages.append(
+                (
+                    slip_steps,
+                    build_training_domain(
+                        case,
+                        cfg,
+                        flow_net,
+                        name="escape_wing_slip",
+                        wing_mode="slip",
+                        wing_weight=float(wh.get("slip_weight", 2.0)),
+                    ),
+                    "enable_hard_no_slip",
+                )
+            )
+            logger.info("Stage escape_wing_slip: %d steps (n·u*=0)", slip_steps)
+        ramp = int(wh.get("noslip_ramp_steps") or 0)
+        if ramp > 0:
+            stages.append(
+                (
+                    ramp,
+                    build_training_domain(
+                        case,
+                        cfg,
+                        flow_net,
+                        name="escape_wing_noslip_ramp",
+                        wing_mode="no_slip",
+                        wing_weight=float(wh.get("noslip_ramp_weight", 0.5)),
+                    ),
+                    None,
+                )
+            )
+            logger.info("Stage escape_wing_noslip_ramp: %d steps (weak no-slip)", ramp)
+
+    curriculum = cfg.custom.curriculum
+    main_steps = int(cfg.training.max_steps)
+    if bool(curriculum.enabled):
+        for i, m in enumerate(float(v) for v in curriculum.nu_multipliers):
+            stages.append(
+                (
+                    main_steps,
+                    build_training_domain(
+                        case, cfg, flow_net, name=f"stage_{i:02d}_nu_x{m:g}", nu_multiplier=m
+                    ),
+                    None,
+                )
+            )
+        logger.info(
+            "Curriculum: %d stages x %d steps, multipliers=%s",
+            len(list(curriculum.nu_multipliers)),
+            main_steps,
+            list(curriculum.nu_multipliers),
+        )
+    else:
+        stages.append(
+            (
+                main_steps,
+                build_training_domain(case, cfg, flow_net, name="wing_flow"),
+                None,
+            )
+        )
+
+    # Timed residual_shift: full physics with Key output offset, then fold into bias.
+    if bool(fs.get("enabled", False)) and str(fs.get("mode", "")).lower() == "residual_shift":
+        steps = fs.get("steps", None)
+        if steps is not None and int(steps) > 0:
+            if not any(d.name == "escape_residual_shift" for _, d, _ in stages):
+                stages.insert(
+                    0,
+                    (
+                        int(steps),
+                        build_training_domain(case, cfg, flow_net, name="escape_residual_shift"),
+                        "fold_residual_shift",
+                    ),
+                )
+                logger.info(
+                    "Stage escape_residual_shift: %d steps (u = u_inf + du) then fold u_inf into bias",
+                    int(steps),
+                )
+        else:
+            logger.info(
+                "residual_shift permanent (steps<=0/null): Key offset stays active; evaluate reads residual_shift_active"
+            )
+
+    return stages
 
 
 # --------------------------------------------------------------------------- #
@@ -605,7 +1006,100 @@ class ExperimentSolver(_MilestoneMixin, Solver):
 
 
 class ExperimentSequentialSolver(_MilestoneMixin, SequentialSolver):
-    pass
+    """SequentialSolver with *per-stage* `max_steps`.
+
+    Modulus-Sym 1.8 stores domains as `(n_repeats, Domain)` and always runs
+    `cfg.training.max_steps` inside each `_train_loop`. Here the tuple means
+    `(max_steps, Domain)` with a single pass per stage, and `self.max_steps`
+    is updated before every loop. Optional `stage_hooks[domain_name]` callables
+    run after that stage finishes (fold residual shift, re-enable hard no-slip).
+    """
+
+    stage_hooks: Dict[str, object]
+    stage_diag: Optional[object]
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        domains: List[Tuple[int, Domain]],
+        stage_hooks: Optional[Dict[str, object]] = None,
+        stage_diag=None,  # noqa: ANN001
+        custom_update_operation=None,  # noqa: ANN001
+    ) -> None:
+        self._stage_max_steps = [int(n) for n, _ in domains]
+        domains_once = [(1, d) for _, d in domains]
+        super().__init__(cfg, domains_once, custom_update_operation=custom_update_operation)
+        self.stage_hooks = dict(stage_hooks or {})
+        self.stage_diag = stage_diag
+
+    def solve(self, sigterm_handler=None) -> None:  # noqa: ANN001
+        if self.cfg.run_mode != "train":
+            return super().solve(sigterm_handler=sigterm_handler)
+
+        from modulus.sym.distributed.manager import DistributedManager
+
+        if DistributedManager().rank == 0:
+            os.makedirs(self._network_dir, exist_ok=True)
+
+        for domain_index in range(self.domain_index, len(self.domains)):
+            self.domain_index = domain_index
+            self.iteration_index = 0
+            self.save_iteration_step()
+            steps = self._stage_max_steps[domain_index]
+            self.max_steps = int(steps)
+            stage_dir = Path(self.network_dir)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            # Mid-stage resume: keep existing flow_network + optim in this stage dir.
+            # First entry into a later stage (no optim yet): copy weights from previous stage.
+            optim_path = stage_dir / "optim_checkpoint.0.pth"
+            model_path = stage_dir / "flow_network.0.pth"
+            resuming_stage = optim_path.is_file()
+            if domain_index > 0 and not resuming_stage:
+                prev_name = self.domains[domain_index - 1][1].name
+                prev_dir = Path(self._network_dir) / prev_name
+                src_ckpt = prev_dir / "flow_network.0.pth"
+                if src_ckpt.is_file():
+                    shutil.copy2(src_ckpt, model_path)
+                    logger.info(
+                        "Carried weights %s -> %s for continuous multi-stage training",
+                        src_ckpt.relative_to(Path(self._network_dir).parent),
+                        model_path.relative_to(Path(self._network_dir).parent),
+                    )
+            elif resuming_stage:
+                logger.info(
+                    "Resuming stage %s from existing optim checkpoint (not re-copying previous stage)",
+                    self.domain.name,
+                )
+            # initial_step is overwritten inside _train_loop via load_network(); leave default.
+            logger.info(
+                "Solving for Domain %s | max_steps=%d (stage %d/%d) | constraints=%s",
+                self.domain.name,
+                self.max_steps,
+                domain_index + 1,
+                len(self.domains),
+                sorted(self.domain.constraints.keys()),
+            )
+            if callable(self.stage_diag):
+                self.stage_diag(self.domain.name, "before", self)
+            self._train_loop(sigterm_handler)
+            # Ctrl+C / SIGTERM: finish this stage's loop but do NOT advance to the next domain.
+            if callable(sigterm_handler) and sigterm_handler():
+                logger.warning(
+                    "Stop requested — staying on stage %s (current_step=%d %d); "
+                    "next resume will continue this stage, not jump ahead",
+                    self.domain.name,
+                    self.domain_index,
+                    self.iteration_index,
+                )
+                self.save_iteration_step()
+                break
+            if callable(self.stage_diag):
+                self.stage_diag(self.domain.name, "after", self)
+            hook = self.stage_hooks.get(self.domain.name)
+            if callable(hook):
+                hook()
+            if self.custom_update_operation is not None:
+                self.custom_update_operation()
 
 
 def _tidy_tensorboard(paths: ExperimentPaths) -> None:
@@ -617,12 +1111,24 @@ def _tidy_tensorboard(paths: ExperimentPaths) -> None:
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+def _verify_init_bias_rmse(flow_net: Arch, case: WingCase, limit_m_s: float = 0.5) -> float:
+    """Forward check after init_bias: fluid RMSE(u - u_inf) in SI must be < limit_m_s."""
+    stats = log_field_diagnostics(flow_net, case, "init_bias step0")
+    rmse = float(stats["fluid_vel_rmse_vs_inf"])
+    if rmse >= limit_m_s:
+        logger.warning("init_bias verification FAILED: fluid RMSE=%.3f m/s (limit %.3f)", rmse, limit_m_s)
+    else:
+        logger.info("init_bias verification OK: fluid RMSE=%.3f m/s (< %.3f)", rmse, limit_m_s)
+    return rmse
+
+
 @modulus.sym.main(config_path="conf", config_name="config")
 def run(cfg: ModulusConfig) -> None:
     stop = GracefulStop()
     exp_cfg = cfg.custom.experiment
     paths = ExperimentPaths.from_run_dir(os.getcwd())  # Hydra already chdir'ed into the run dir
     paths.make_train_dirs()
+    setup_run_logging(paths.root / "train.log")
     resume = bool(exp_cfg.resume)
     snapshot = write_config_snapshot(cfg, paths, resume=resume)
     logger.info("Experiment directory: %s (%s)", paths.root, "resume" if resume else "new run")
@@ -651,6 +1157,38 @@ def run(cfg: ModulusConfig) -> None:
         logger.info("GPU: %s, free VRAM %.2f / %.2f GB", torch.cuda.get_device_name(0), free / 1e9, total / 1e9)
 
     input_bounds = case.geometry.tunnel_bounds if bool(cfg.custom.tunnel.normalise_network_inputs) else None
+    escape = _escape_cfg(cfg)
+    fs = escape.get("freestream_start") or {}
+    wh = escape.get("wing_homotopy") or {}
+    fs_mode = str(fs.get("mode", "")).lower() if bool(fs.get("enabled", False)) else ""
+    if bool(fs.get("enabled", False)) and fs_mode not in {"warmup_constraint", "init_bias", "residual_shift"}:
+        logger.warning(
+            "freestream_start.mode=%r is not recognized — init_bias / residual_shift / warmup will NOT run",
+            fs.get("mode"),
+        )
+
+    # residual_shift: Key output shift so the MLP learns du; evaluate uses checkpoint meta.
+    output_shift = network_output_shift(cfg, case.scales)
+    residual_shift_active = False
+    if fs_mode == "residual_shift":
+        output_shift = case.scales.inflow_star
+        cfg.custom.network.freestream_offset = True
+        residual_shift_active = True
+        steps_rs = fs.get("steps", None)
+        if steps_rs is None or int(steps_rs) <= 0:
+            logger.info("residual_shift: permanent Key offset (steps<=0); residual_shift_active=True in checkpoints")
+        else:
+            logger.info("residual_shift: timed Key offset for %d steps, then bias fold", int(steps_rs))
+
+    # init_bias should not also use Key freestream_offset (bias alone sets u_inf).
+    if fs_mode == "init_bias" and bool(cfg.custom.network.get("freestream_offset", False)):
+        logger.warning(
+            "init_bias with freestream_offset=true: disabling Key shift so bias alone sets u_inf "
+            "(evaluate architecture unchanged — freestream_offset stays false after snapshot refresh)"
+        )
+        cfg.custom.network.freestream_offset = False
+        output_shift = None
+
     distance_net = (
         fit_wall_distance(case.geometry.mesh, case.geometry.tunnel_bounds, case.geometry.wing.sdf)
         if hard_no_slip_enabled(cfg)
@@ -659,33 +1197,118 @@ def run(cfg: ModulusConfig) -> None:
     flow_net = make_flow_network(
         cfg,
         input_bounds=input_bounds,
-        output_shift=network_output_shift(cfg, case.scales),
+        output_shift=output_shift,
         distance_net=distance_net,
     )
+    if torch.cuda.is_available():
+        flow_net.cuda()
 
-    milestones = MilestoneSaver(
-        flow_net,
-        paths,
-        milestone_freq,
-        extra={
-            "arch": OmegaConf.to_container(cfg.arch.fully_connected, resolve=True),
-            "stl_path": str(cfg.custom.geometry.stl_path),
-            "experiment": paths.root.name,
-        },
+    # Hard no-slip on the wall fights freestream warmup / wing-slip homotopy.
+    if hard_no_slip_enabled(cfg) and (
+        fs_mode == "warmup_constraint" or bool(wh.get("enabled", False))
+    ):
+        set_hard_no_slip_enforced(flow_net, False)
+        logger.info(
+            "Hard no-slip factor disabled for freestream warmup / wing_homotopy "
+            "(re-enabled after slip stage, or after warmup if no homotopy)"
+        )
+
+    if fs_mode == "init_bias":
+        if resume:
+            logger.info("init_bias skipped on resume (weights already trained)")
+        else:
+            apply_freestream_init_bias(
+                flow_net,
+                case.scales.inflow_star,
+                float(fs.get("bias_weight_scale", 0.01)),
+                assume_no_output_shift=True,
+            )
+            _verify_init_bias_rmse(flow_net, case, limit_m_s=0.5)
+
+    _overwrite_config_snapshot(cfg, paths)
+
+    inflow_list = [float(v) for v in case.scales.inflow_star]
+    ckpt_extra: Dict[str, object] = {
+        "arch": OmegaConf.to_container(cfg.arch.fully_connected, resolve=True),
+        "stl_path": str(cfg.custom.geometry.stl_path),
+        "experiment": paths.root.name,
+        "inflow_star": inflow_list,
+    }
+    # Only stamp residual_shift_active when that mode is in use. Writing False for every
+    # freestream_offset run made evaluate.py drop the Key +u_inf shift (run_010).
+    if fs_mode == "residual_shift":
+        ckpt_extra["residual_shift_active"] = bool(residual_shift_active)
+    milestones = MilestoneSaver(flow_net, paths, milestone_freq, extra=ckpt_extra)
+
+    stage_plan = build_stage_plan(case, cfg, flow_net)
+    logger.info(
+        "Stage plan: %s",
+        [(d.name, steps, sorted(d.constraints.keys()), hook) for steps, d, hook in stage_plan],
     )
+    hooks: Dict[str, object] = {}
 
-    curriculum = cfg.custom.curriculum
-    if bool(curriculum.enabled):
-        multipliers = [float(m) for m in curriculum.nu_multipliers]
-        domains = [
-            (1, build_training_domain(case, cfg, flow_net, name=f"stage_{i:02d}_nu_x{m:g}", nu_multiplier=m))
-            for i, m in enumerate(multipliers)
-        ]
-        logger.info("Curriculum (Reynolds continuation) with %d stages: %s", len(domains), multipliers)
-        solver: Solver = ExperimentSequentialSolver(cfg, domains)
+    def _fold_shift() -> None:
+        nonlocal residual_shift_active
+        probe = case.geometry.fluid.sample_interior(2048)
+        pts = np.concatenate([probe["x"], probe["y"], probe["z"]], axis=1)
+        folded, max_diff = fold_output_shift_into_bias(flow_net, probe_pts_star=pts, atol=1e-5)
+        if folded:
+            residual_shift_active = False
+            ckpt_extra["residual_shift_active"] = False
+            cfg.custom.network.freestream_offset = False
+            _overwrite_config_snapshot(cfg, paths)
+            # Modulus already wrote flow_network.0.pth *before* this hook. Rewrite it
+            # so the SequentialSolver weight carry into the next stage loads the
+            # folded bias / zeroed output_scales_tensor (not the pre-fold shift).
+            stage_ckpt = paths.train / "escape_residual_shift" / "flow_network.0.pth"
+            stage_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(flow_net.state_dict(), stage_ckpt)
+            logger.info(
+                "Updated config_snapshot after residual_shift fold "
+                "(freestream_offset=false, residual_shift_active=false, max_abs_diff=%.3e); "
+                "rewrote %s",
+                max_diff,
+                stage_ckpt.relative_to(paths.root),
+            )
+
+    def _enable_hn() -> None:
+        set_hard_no_slip_enforced(flow_net, True)
+
+    for _steps, dom, hook_name in stage_plan:
+        if hook_name == "fold_residual_shift":
+            hooks[dom.name] = _fold_shift
+        elif hook_name == "enable_hard_no_slip":
+            hooks[dom.name] = _enable_hn
+    # If warmup runs without a later slip stage, re-enable hard no-slip after warmup.
+    has_slip = any(d.name == "escape_wing_slip" for _, d, _ in stage_plan)
+    if (
+        hard_no_slip_enabled(cfg)
+        and any(d.name == "escape_freestream_warmup" for _, d, _ in stage_plan)
+        and not has_slip
+    ):
+        hooks["escape_freestream_warmup"] = _enable_hn
+
+    def _stage_diag(domain_name: str, when: str, solver: object) -> None:
+        log_optimizer_lr(getattr(solver, "optimizer", None), f"{when} {domain_name}")
+        log_field_diagnostics(flow_net, case, f"{when} {domain_name}")
+
+    need_seq = len(stage_plan) > 1 or any(h is not None for *_, h in stage_plan)
+    if need_seq:
+        domains = [(int(steps), dom) for steps, dom, _ in stage_plan]
+        logger.info(
+            "Sequential training: %d stages %s",
+            len(domains),
+            [(d.name, s) for s, d in domains],
+        )
+        solver: Solver = ExperimentSequentialSolver(
+            cfg, domains, stage_hooks=hooks, stage_diag=_stage_diag
+        )
     else:
-        domain = build_training_domain(case, cfg, flow_net, name="wing_flow")
-        solver = ExperimentSolver(cfg, domain)
+        steps, dom, _ = stage_plan[0]
+        cfg.training.max_steps = int(steps)
+        solver = ExperimentSolver(cfg, dom)
+        logger.info("Single-domain training: %s constraints=%s", dom.name, sorted(dom.constraints.keys()))
+        log_field_diagnostics(flow_net, case, f"before {dom.name}")
     solver.milestone_saver = milestones  # type: ignore[attr-defined]
 
     if torch.cuda.is_available():
@@ -694,8 +1317,10 @@ def run(cfg: ModulusConfig) -> None:
         solver.solve(sigterm_handler=stop)
         _save_on_stop(solver, stop, paths)
     finally:
-        # final weights are persisted on normal completion, on Ctrl+C and on errors
         stage = solver._stage_name() if isinstance(solver, _MilestoneMixin) else None  # type: ignore[attr-defined]
+        if not need_seq:
+            log_optimizer_lr(getattr(solver, "optimizer", None), f"after {stage_plan[0][1].name}")
+            log_field_diagnostics(flow_net, case, f"after {stage_plan[0][1].name}")
         milestones.save_final(_current_step(solver, paths), stage)
         _tidy_tensorboard(paths)
 

@@ -9,7 +9,7 @@ with the viscosity / density expressed in solver units (see `FlowScales`).
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -150,6 +150,9 @@ class HardNoSlipArch(FullyConnectedArch):
     longer satisfy no-slip by stopping the flow in a thick region around the
     wing (the stagnant slab of runs 001-009). The distance net is a frozen
     submodule, so it is saved and restored with the flow network weights.
+
+    `enforce_no_slip` can be toggled off during a wing-slip homotopy stage
+    (otherwise hard u=0 on the wall makes n·u=0 trivial and useless).
     """
 
     def __init__(self, *args, distance_net: WallDistanceNet, delta: float, **kwargs) -> None:  # noqa: ANN002, ANN003
@@ -157,12 +160,150 @@ class HardNoSlipArch(FullyConnectedArch):
         self.distance_net = distance_net
         self.delta = float(delta)
         self.eps = 1e-3 * float(delta)
+        self.enforce_no_slip = True
 
     def _tensor_forward(self, x: Tensor) -> Tensor:
         out = super()._tensor_forward(x)
+        if not self.enforce_no_slip:
+            return out
         d = self.distance_net(x)
         f = torch.tanh((torch.sqrt(d * d + self.eps**2) - self.eps) / self.delta)
         return torch.cat([out[..., 0:3] * f, out[..., 3:4]], dim=-1)
+
+
+def _final_linear(flow_net: Arch) -> nn.Linear:
+    """Return the last dense layer that produces [u, v, w, p]."""
+    core = getattr(flow_net, "_impl", None)
+    if core is None or not hasattr(core, "final_layer"):
+        raise TypeError(f"Cannot locate final linear layer on {type(flow_net).__name__}")
+    layer = core.final_layer
+    linear = getattr(layer, "linear", layer)
+    if not hasattr(linear, "bias") or linear.bias is None or linear.bias.numel() < 4:
+        raise TypeError(f"Final layer of {type(flow_net).__name__} has no usable bias")
+    return linear
+
+
+def _scale_final_weights(linear: nn.Linear, scale: float) -> None:
+    """Shrink final dense weights; prefer `weight_g` when weight_norm is on.
+
+    Modulus applies WeightNormLinear to hidden FC layers; the final layer is often
+    a plain ``nn.Linear``. Scaling both ``weight`` and ``weight_g`` would
+    double-shrink WeightNormLinear, so only one path is used.
+    """
+    weight_g = getattr(linear, "weight_g", None)
+    if weight_g is not None:
+        weight_g.mul_(scale)
+    else:
+        linear.weight.mul_(scale)
+
+
+def apply_freestream_init_bias(
+    flow_net: Arch,
+    inflow_star: Sequence[float],
+    weight_scale: float,
+    *,
+    assume_no_output_shift: bool = True,
+) -> None:
+    """Step-0 init: shrink final weights and set bias so the net emits free stream.
+
+    Writes the absolute free-stream vector into the final bias in *output* space
+    when there is no Key output shift. If a Key shift is present, subtracts it so
+    the composed output is still u_inf (raw bias compensates). Does not change
+    architecture — evaluate.py needs no special casing.
+    """
+    linear = _final_linear(flow_net)
+    scale = float(weight_scale)
+    with torch.no_grad():
+        _scale_final_weights(linear, scale)
+        target = torch.tensor(
+            [float(inflow_star[0]), float(inflow_star[1]), float(inflow_star[2]), 0.0],
+            dtype=linear.bias.dtype,
+            device=linear.bias.device,
+        )
+        scales = getattr(flow_net, "output_scales_tensor", None)
+        if scales is not None and not assume_no_output_shift:
+            shift = scales[0].detach()
+            target = target - shift.to(dtype=target.dtype, device=target.device)[: linear.bias.numel()]
+        elif scales is not None and float(scales[0].abs().sum()) > 0.0:
+            # Key shift already adds u_inf — zero velocity bias in raw space.
+            shift = scales[0].detach()
+            target = target - shift.to(dtype=target.dtype, device=target.device)[: linear.bias.numel()]
+        linear.bias.copy_(target[: linear.bias.numel()])
+    has_g = getattr(linear, "weight_g", None) is not None
+    logger.info(
+        "init_bias: final-layer weights x%.3g (weight_g=%s), bias set for freestream start",
+        scale,
+        has_g,
+    )
+
+
+def fold_output_shift_into_bias(
+    flow_net: Arch,
+    *,
+    probe_pts_star: Optional[np.ndarray] = None,
+    atol: float = 1e-5,
+) -> Tuple[bool, float]:
+    """Absorb Key output shift into the final bias and zero the shift (continuous field).
+
+    Used when ending a timed `residual_shift` stage: u = shift + raw becomes
+    u = raw' with raw' = raw + shift, by b <- b + shift/scale (handles weight_norm
+    final layers that still expose `.bias`).
+
+    Returns (folded, max_abs_diff). When `probe_pts_star` is given, evaluates the
+    network before/after and asserts continuity to `atol`.
+    """
+    scales = getattr(flow_net, "output_scales_tensor", None)
+    if scales is None:
+        return False, 0.0
+    shift = scales[0].detach().clone()
+    if float(shift.abs().sum()) == 0.0:
+        return False, 0.0
+
+    before: Optional[Dict[str, np.ndarray]] = None
+    if probe_pts_star is not None:
+        from src.logging_utils import sample_network_outputs
+
+        before = sample_network_outputs(flow_net, probe_pts_star)
+
+    linear = _final_linear(flow_net)
+    with torch.no_grad():
+        # process_output: out = raw * scale + shift
+        scale = scales[1].detach().clamp(min=1e-12)
+        linear.bias.add_(shift[: linear.bias.numel()] / scale[: linear.bias.numel()])
+        scales[0].zero_()
+
+    max_diff = 0.0
+    if before is not None and probe_pts_star is not None:
+        from src.logging_utils import sample_network_outputs
+
+        after = sample_network_outputs(flow_net, probe_pts_star)
+        for key in before:
+            max_diff = max(max_diff, float(np.max(np.abs(before[key] - after[key]))))
+        logger.info(
+            "residual_shift fold continuity: max_abs_diff=%.3e (atol=%.1e) %s",
+            max_diff,
+            atol,
+            "OK" if max_diff < atol else "FAIL",
+        )
+        if max_diff >= atol:
+            logger.warning(
+                "residual_shift fold continuity check failed (max_abs_diff=%.3e >= %.1e)",
+                max_diff,
+                atol,
+            )
+
+    logger.info(
+        "residual_shift fold: absorbed output shift %s into final bias; shift buffer zeroed",
+        [round(float(v), 6) for v in shift.tolist()],
+    )
+    return True, max_diff
+
+
+def set_hard_no_slip_enforced(flow_net: Arch, enabled: bool) -> None:
+    """Toggle HardNoSlipArch wall factor (no-op for plain / Fourier nets)."""
+    if isinstance(flow_net, HardNoSlipArch):
+        flow_net.enforce_no_slip = bool(enabled)
+        logger.info("Hard no-slip enforcement: %s", enabled)
 
 
 def make_flow_network(

@@ -103,7 +103,9 @@ def _case_title(meta: Mapping[str, Any]) -> str:
             f"V∞ = {flow.get('V_inf_m_s', float('nan')):.1f} m/s, α = {flow.get('alpha_deg', float('nan')):.1f}°, "
             f"Re = {flow.get('Re_chord', float('nan')):.2e}"
         )
-    if ckpt.get("step") is not None:
+    if meta.get("initial_state"):
+        parts.append("stan początkowy (step 0)")
+    elif ckpt.get("step") is not None:
         parts.append(f"step {ckpt['step']}")
     if meta.get("experiment"):
         parts.append(str(meta["experiment"]))
